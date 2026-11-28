@@ -11,6 +11,15 @@ NSString *IBPlayableURLWithHeaders(NSString *url, NSDictionary *headers);
 // decoder (H.264 Baseline/Main up to level 3.1 / 720p, AAC/MP3), or nil if it can.
 NSString *IBVariantProblem(NSString *streamInfLine);
 
+// The A4 is specified for H.264 Baseline/Main up to level 3.1 but decodes many
+// High-profile 720p streams too. On by default (setting "a4HighProfile" = "0" turns
+// it off); a channel that then fails on the phone is hidden.
+BOOL IBAllowHighProfile(void);
+
+// Address of a stream converted for the iPhone 4 by the optional conversion server
+// (setting "relayServer", tools/ipad/ibox-relay.py), nil when there is none.
+NSString *IBRelayURL(NSString *url, NSDictionary *headers);
+
 typedef NS_ENUM(NSInteger, IBStreamVerdict) {
     IBStreamPlayable,      // compatible (or not HLS, so unknown until AVPlayer tries)
     IBStreamIncompatible,  // only variants the A4 can't decode
@@ -50,6 +59,9 @@ void IBProbeStream(NSString *url, NSDictionary *headers, void (^done)(IBStreamVe
 
 @interface IBJellyfin : NSObject
 + (IBPage *)rootPage;
+// Diagnostics without content: sign-in and the home-page requests, as status codes and
+// item counts only (no titles). Runs in the background, `done` on the main thread.
++ (void)diagnose:(void (^)(NSDictionary *report))done;
 + (IBPage *)searchPage:(NSString *)query;
 @end
 

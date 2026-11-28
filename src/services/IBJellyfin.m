@@ -187,6 +187,54 @@ static NSString *const kFields = @"Fields=PrimaryImageAspectRatio,ProductionYear
     });
 }
 
++ (void)diagnose:(void (^)(NSDictionary *))done {
+    NSString *server = [self server];
+    if (!server) return done(@{@"error": @"no server set"});
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSMutableArray *steps = [NSMutableArray array];
+        NSDictionary *(^call)(NSString *, NSString *, NSDictionary *, NSData *) = ^NSDictionary *(NSString *method, NSString *path, NSDictionary *headers, NSData *body) {
+            NSError *error = nil;
+            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+            IBHTTPResponse *r = [IBHTTP syncRequest:[server stringByAppendingString:path] method:method headers:headers body:body
+                                          onHeaders:nil onData:nil error:&error];
+            id json = [r json];
+            NSMutableDictionary *d = [@{@"request": [NSString stringWithFormat:@"%@ %@", method, [path componentsSeparatedByString:@"?"][0]],
+                                        @"status": @(r.status), @"ms": @((int)((CFAbsoluteTimeGetCurrent() - t0) * 1000)),
+                                        @"bytes": @(r.body.length), @"error": error.localizedDescription ?: @"",
+                                        @"finalURL": r.url.absoluteString ?: @"", @"server": r.headers[@"server"] ?: @"",
+                                        @"contentType": r.headers[@"content-type"] ?: @""} mutableCopy];
+            if ([IBDict(json)[@"Items"] isKindOfClass:[NSArray class]]) d[@"items"] = @(IBArray(IBDict(json)[@"Items"]).count);
+            if (!json && r.body.length && r.status >= 300) {  // an error page (not library content): first bytes
+                NSString *t = [[NSString alloc] initWithData:[r.body subdataWithRange:NSMakeRange(0, MIN((NSUInteger)200, r.body.length))]
+                                                    encoding:NSUTF8StringEncoding];
+                d[@"body"] = t ?: @"(binary)";
+            }
+            [steps addObject:d];
+            return @{@"json": json ?: [NSNull null]};
+        };
+        NSMutableDictionary *h = [[self authHeaders] mutableCopy];
+        h[@"Content-Type"] = @"application/json";
+        h[@"Accept"] = @"application/json";
+        // Sign in afresh with the stored user and password (the session token is renewed).
+        NSData *creds = [NSJSONSerialization dataWithJSONObject:@{@"Username": [IBSettings get:@"jellyfinUser"] ?: @"",
+                                                                 @"Pw": [IBSettings get:@"jellyfinPassword"] ?: @""} options:0 error:NULL];
+        call(@"GET", @"/System/Info/Public", @{@"Accept": @"application/json"}, nil);
+        NSDictionary *login = call(@"POST", @"/Users/AuthenticateByName", h, creds);
+        NSDictionary *lj = IBDict(login[@"json"]);
+        NSString *token = IBString(lj[@"AccessToken"]), *uid = IBString(IBDict(lj[@"User"])[@"Id"]);
+        if (token.length && uid.length) {
+            [IBSettings update:@{@"jellyfinToken": token, @"jellyfinUserId": uid}];
+            NSMutableDictionary *a = [[self authHeaders] mutableCopy];
+            a[@"Accept"] = @"application/json";
+            call(@"GET", [NSString stringWithFormat:@"/Users/%@/Views", uid], a, nil);
+            call(@"GET", [NSString stringWithFormat:@"/Users/%@/Items/Resume?Limit=12&MediaTypes=Video&%@", uid, kFields], a, nil);
+            call(@"GET", [NSString stringWithFormat:@"/Shows/NextUp?UserId=%@&Limit=12&%@", uid, kFields], a, nil);
+        }
+        NSDictionary *report = @{@"server": server, @"signedIn": @(token.length > 0), @"steps": steps};
+        dispatch_async(dispatch_get_main_queue(), ^{ done(report); });
+    });
+}
+
 + (IBPage *)setupPage {
     return [IBPage pageWithTitle:@"Connect to Jellyfin" shape:IBShapeRow loader:^(IBPage *p, IBPageDone done) {
         [self discover:^(NSArray *servers) {

@@ -1,0 +1,10 @@
+[Unit]
+Description=iBox relay: rebuild the cleaned IPTV channel lists
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/ibox-relay/ibox-relay.py curate fr
+User=ibox-relay
+StateDirectory=ibox-relay
+Nice=10

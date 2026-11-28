@@ -355,6 +355,7 @@ static void *kItemStatusContext = &kItemStatusContext;
 
 - (void)failed:(NSString *)message {
     [self.spinner stopAnimating];
+    if (self.currentMedia.onFail) self.currentMedia.onFail(self.currentMedia, message);
     [[IBTV shared] toast:[NSString stringWithFormat:@"%@ — %@", self.currentMedia.title ?: @"", message]];
     // Skip to the next item only for playlists/albums; a failed live channel stays put.
     if (!self.currentMedia.live && self.index + 1 < (NSInteger)self.mutableQueue.count) {

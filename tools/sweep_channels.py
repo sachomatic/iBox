@@ -65,9 +65,18 @@ def play(base, ch, limit=40):
             advancing += 1
             # A moving clock alone can be sound only: require a decoded picture
             # unless the stream has no video track at all (radio-style channel).
-            picture = (p.get("width") or 0) > 0 or not p.get("videoTrack", True)
+            picture = p.get("picture", (p.get("width") or 0) > 0) or not p.get("videoTrack", True)
             if advancing >= 3 and pos > 5 and picture:
-                return "plays", "%.0fs in %.0fs, %dx%d" % (pos, time.time() - start, p.get("width") or 0, p.get("height") or 0)
+                # Watch a little longer: smooth (clock at ~1x, no stall) or stuttering?
+                t0, p0 = time.time(), pos
+                s0 = (p.get("stream") or {}).get("stalls", 0)
+                time.sleep(15)
+                p2 = api(base, "/api/state").get("player") or {}
+                rate = ((p2.get("position") or 0) - p0) / max(1, time.time() - t0)
+                stalls = (p2.get("stream") or {}).get("stalls", 0) - s0
+                verdict = "plays" if rate >= 0.85 and not stalls else "stutters"
+                return verdict, "%.0fs in %.0fs, %dx%d, rate %.2f, stalls %s" % (pos, time.time() - start, p.get("width") or 0,
+                                                                                  p.get("height") or 0, rate, stalls)
         last = pos
     return "stalled", "no progress in %ds" % limit
 
@@ -97,7 +106,7 @@ def main():
         json.dump(results, open(out, "w"), indent=1)
     plays = sum(1 for r in results if r.get("play") == "plays")
     print("summary: %d channels, %d play, %d failed/stalled after probe, %d filtered by probe" % (
-        len(results), plays, sum(1 for r in results if r.get("play") in ("failed", "stalled")),
+        len(results), plays, sum(1 for r in results if r.get("play") in ("failed", "stalled", "stutters")),
         sum(1 for r in results if r["probe"] != "playable")))
 
 

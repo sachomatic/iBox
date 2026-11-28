@@ -3,6 +3,27 @@
 #import "IBTV.h"
 #import "IBPlayer.h"
 #import "IBRemoteAPI.h"
+#import <CommonCrypto/CommonDigest.h>
+
+BOOL IBAllowHighProfile(void) {
+    return ![[IBSettings get:@"a4HighProfile"] isEqualToString:@"0"];
+}
+
+NSString *IBRelayURL(NSString *url, NSDictionary *headers) {
+    NSString *relay = [[IBSettings get:@"relayServer"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (!relay.length || !url.length) return nil;
+    if (![relay hasPrefix:@"http"]) relay = [@"http://" stringByAppendingString:relay];
+    while ([relay hasSuffix:@"/"]) relay = [relay substringToIndex:relay.length - 1];
+    NSData *d = [url dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char sha[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(d.bytes, (CC_LONG)d.length, sha);
+    NSMutableString *jid = [NSMutableString string];
+    for (int i = 0; i < 8; i++) [jid appendFormat:@"%02x", sha[i]];
+    NSMutableString *u = [NSMutableString stringWithFormat:@"%@/live/%@/index.m3u8?u=%@", relay, jid, [IBHTTP escape:url]];
+    if (headers[@"User-Agent"]) [u appendFormat:@"&ua=%@", [IBHTTP escape:headers[@"User-Agent"]]];
+    if (headers[@"Referer"]) [u appendFormat:@"&ref=%@", [IBHTTP escape:headers[@"Referer"]]];
+    return u;
+}
 
 NSString *IBPlayableURL(NSString *url) {
     return IBPlayableURLWithHeaders(url, nil);
@@ -60,10 +81,14 @@ NSString *IBVariantProblem(NSString *line) {
             profile = (unsigned)[parts[0] intValue];
             level = (unsigned)[parts[1] intValue];
         }
-        if (profile && profile != 66 && profile != 77) {
+        BOOL high = profile == 100 && IBAllowHighProfile();
+        if (profile && profile != 66 && profile != 77 && !high) {
             return profile == 100 ? @"H.264 High profile video" : [NSString stringWithFormat:@"H.264 profile %u video", profile];
         }
-        if (level > 31) return [NSString stringWithFormat:@"H.264 level %.1f video", level / 10.0];
+        int height = r ? [[line substringWithRange:[r rangeAtIndex:2]] intValue] : 0;
+        if (level > 31 && !(IBAllowHighProfile() && level <= 40 && height > 0 && height <= 720)) {
+            return [NSString stringWithFormat:@"H.264 level %.1f video", level / 10.0];
+        }
     }
     return nil;
 }
@@ -76,7 +101,8 @@ static NSTimeZone *gGeoTimeZone;
 
 + (NSArray *)settingKeys {
     return @[@"jellyfinURL", @"jellyfinUser", @"jellyfinPassword", @"youtubeApiKey", @"spotifyClientId",
-             @"spotifyClientSecret", @"iptvURL", @"country", @"weatherLocation", @"vncHosts", @"screensaver"];
+             @"spotifyClientSecret", @"iptvURL", @"country", @"weatherLocation", @"vncHosts", @"screensaver",
+             @"relayServer", @"chargeLimit", @"a4HighProfile"];
 }
 
 + (void)start {
@@ -219,6 +245,21 @@ static NSTimeZone *gGeoTimeZone;
     }] withShape:IBShapeRow];
 }
 
++ (IBItem *)batteryCareRow {
+    NSString *v = [IBSettings get:@"chargeLimit"] ?: @"80-50";
+    NSArray *parts = [v componentsSeparatedByString:@"-"];
+    NSString *label = [v isEqualToString:@"off"] ? @"Off: charges to 100 %"
+        : [NSString stringWithFormat:@"Stops charging at %@ %%, charges again below %@ %%", parts[0], parts.count > 1 ? parts[1] : @"50"];
+    NSString *state = [NSString stringWithContentsOfFile:@"/tmp/ibox-charge" encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+    if ([state rangeOfString:@"paused=1"].location != NSNotFound) label = [label stringByAppendingString:@" (paused now)"];
+    return [[IBItem itemWithTitle:@"Battery care" subtitle:[label stringByAppendingString:@"  \u2014  OK to change"] image:nil action:^{
+        NSArray *order = @[@"80-50", @"90-60", @"70-40", @"off"];
+        NSUInteger i = [order indexOfObject:v];
+        [IBSettings set:@"chargeLimit" value:order[(i == NSNotFound ? 0 : i + 1) % order.count]];
+        [[IBTV shared] reloadTopPage];
+    }] withShape:IBShapeRow];
+}
+
 + (IBPage *)settingsPage {
     IBPage *page = [IBPage pageWithTitle:@"Settings" shape:IBShapeRow loader:^(IBPage *p, IBPageDone done) {
         NSString *ip = IBLocalIPAddress();
@@ -230,6 +271,7 @@ static NSTimeZone *gGeoTimeZone;
             [[IBItem itemWithTitle:@"Video output" subtitle:[IBTV shared].outputDescription ?: @"Preview on iPhone screen" image:nil action:nil] withShape:IBShapeRow],
             [self tvPictureRow],
             [self screensaverRow],
+            [self batteryCareRow],
             [[IBItem itemWithTitle:@"Reset" subtitle:@"Stops everything that plays and goes back to Home"
                              image:nil action:^{ [[IBTV shared] resetUI]; }] withShape:IBShapeRow],
             [[IBItem itemWithTitle:@"Restart the app" subtitle:@"If iBox itself is stuck: it closes and reopens in about 10 s"
@@ -244,7 +286,8 @@ static NSTimeZone *gGeoTimeZone;
             [self settingRow:@"Spotify client ID" key:@"spotifyClientId" secure:NO hint:@"Optional — enables Spotify search"],
             [self settingRow:@"Spotify client secret" key:@"spotifyClientSecret" secure:YES hint:nil],
             [IBItem header:@"Live TV, radio & weather"],
-            [self settingRow:@"Live TV playlist (M3U)" key:@"iptvURL" secure:NO hint:@"Default: iptv-org channels for your country"],
+            [self settingRow:@"Live TV playlists (M3U)" key:@"iptvURL" secure:NO hint:@"Several allowed: separate them with ; (an optional name after a space)"],
+            [self settingRow:@"Conversion server" key:@"relayServer" secure:NO hint:@"Optional, e.g. http://192.168.1.78:8097 (tools/ipad)"],
             [self settingRow:@"Country code" key:@"country" secure:NO hint:[NSString stringWithFormat:@"Auto (%@)", [self country]]],
             [self settingRow:@"Weather location" key:@"weatherLocation" secure:NO hint:@"Auto from IP, or \"lat,lon\""],
         ], nil);
@@ -379,9 +422,20 @@ static NSTimeZone *gGeoTimeZone;
 static NSMutableDictionary *gChannelChecks;
 static BOOL gChannelChecksDirty;
 
+// A channel the bundled list marks "direct" was played smoothly on an iPhone 4: a codec
+// doubt from the probe (e.g. level 4.0 with no resolution in the playlist) or a first answer
+// that isn't a playlist doesn't hide it. Being offline still does.
+static IBStreamVerdict TrustVerified(IBStreamVerdict verdict, NSString *reason, BOOL verified) {
+    if (!verified) return verdict;
+    if (verdict == IBStreamIncompatible) return IBStreamPlayable;
+    if (verdict == IBStreamBlocked && [reason rangeOfString:@"didn't send a video playlist"].location != NSNotFound) return IBStreamPlayable;
+    return verdict;
+}
+
 static NSString *ChannelChecksPath(void) {
     NSString *caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-    return [caches stringByAppendingPathComponent:@"ibox-channel-checks-v2.plist"];
+    // v3: High-profile 720p is now tried, so verdicts made under the old rules are dropped.
+    return [caches stringByAppendingPathComponent:@"ibox-channel-checks-v4.plist"];
 }
 
 static NSMutableDictionary *ChannelChecks(void) {
@@ -403,7 +457,16 @@ static NSDictionary *IBCachedChannelCheck(NSString *url) {
 
 static void IBStoreChannelCheck(NSString *url, IBStreamVerdict verdict, NSString *reason) {
     if (!url) return;
+    // A decode failure seen during real playback beats a probe that says "playable".
+    if (verdict == IBStreamPlayable && [IBCachedChannelCheck(url)[@"dec"] boolValue]) return;
     ChannelChecks()[url] = @{@"v": @(verdict), @"r": reason ?: @"", @"t": @([[NSDate date] timeIntervalSince1970])};
+    gChannelChecksDirty = YES;
+}
+
+static void IBStoreDecodeFailure(NSString *url, NSString *reason) {
+    if (!url) return;
+    ChannelChecks()[url] = @{@"v": @(IBStreamIncompatible), @"r": reason ?: @"", @"dec": @YES,
+                             @"t": @([[NSDate date] timeIntervalSince1970])};
     gChannelChecksDirty = YES;
 }
 
@@ -452,7 +515,8 @@ static NSString *ShortReason(NSDictionary *check) {
     NSString *lastGroup = nil;
     for (NSDictionary *c in self.channels) {
         NSDictionary *check = IBCachedChannelCheck(c[@"url"]);
-        if (check && [check[@"v"] integerValue] != IBStreamPlayable) {
+        BOOL convertible = check && [check[@"v"] integerValue] == IBStreamIncompatible && IBRelayURL(c[@"url"], nil);
+        if (check && [check[@"v"] integerValue] != IBStreamPlayable && !convertible) {
             [hidden addObject:@[c, check]];
             continue;
         }
@@ -467,7 +531,7 @@ static NSString *ShortReason(NSDictionary *check) {
         [items addObject:[IBItem header:@"Not playable on this iPhone"]];
         NSString *title = self.baseTitle;
         [items addObject:[[IBItem itemWithTitle:[NSString stringWithFormat:@"Show %lu hidden channels", (unsigned long)hidden.count]
-                                       subtitle:@"1080p-only, H.264 High profile, offline or geo-blocked — you can still try them"
+                                       subtitle:IBRelayURL(@"x", nil) ? @"Offline or geo-blocked — you can still try them" : @"Formats the iPhone 4 can't decode, offline or geo-blocked — you can still try them"
                                           image:nil action:^{
             NSMutableArray *rows = [NSMutableArray array];
             for (NSArray *h in hidden) {
@@ -521,7 +585,7 @@ static NSString *ShortReason(NSDictionary *check) {
         __weak IBChannelChecker *weakSelf = self;
         [IBServices probeStream:c[@"url"] headers:[c[@"headers"] count] ? c[@"headers"] : nil
                            done:^(IBStreamVerdict verdict, NSString *reason) {
-            IBStoreChannelCheck(c[@"url"], verdict, reason);
+            IBStoreChannelCheck(c[@"url"], TrustVerified(verdict, reason, [c[@"verified"] boolValue]), reason);
             IBChannelChecker *s = weakSelf;
             if (!s) return;
             s.running--;
@@ -577,6 +641,7 @@ static NSString *ShortReason(NSDictionary *check) {
             pending = [@{@"name": name,
                          @"logo": [self attribute:@"tvg-logo" in:line] ?: @"",
                          @"group": [[[self attribute:@"group-title" in:line] componentsSeparatedByString:@";"] firstObject] ?: @"Other",
+                         @"mode": [self attribute:@"ibox-mode" in:line] ?: @"",
                          @"headers": [NSMutableDictionary dictionary]} mutableCopy];
             NSString *ua = [self attribute:@"http-user-agent" in:line], *ref = [self attribute:@"http-referrer" in:line];
             if (ua.length) pending[@"headers"][@"User-Agent"] = ua;
@@ -620,12 +685,42 @@ static NSString *ShortReason(NSDictionary *check) {
                     m.live = YES;
                     NSDictionary *headers = [c[@"headers"] count] ? [c[@"headers"] copy] : nil;
                     NSString *streamURL = c[@"url"];
+                    BOOL convert = [c[@"mode"] isEqualToString:@"convert"];  // the list says the A4 can't take it
+                    BOOL verified = [c[@"mode"] isEqualToString:@"direct"];  // played smoothly on an iPhone 4
+                    if (convert && !IBCachedChannelCheck(streamURL)) {
+                        IBStoreChannelCheck(streamURL, IBStreamIncompatible,
+                                            @"this channel only sends video the iPhone 4 can't decode; it plays through a conversion server");
+                    }
                     m.headers = headers;
                     m.resolver = ^(IBMedia *media, IBResolveDone done) {
+                        NSDictionary *known = IBCachedChannelCheck(streamURL);
+                        NSString *relay = IBRelayURL(streamURL, headers);
+                        if (relay && (convert || [known[@"dec"] boolValue])) {  // known not to decode here: convert straight away
+                            media.note = @"Converted by the conversion server";
+                            media.headers = nil;
+                            return done(relay, nil);
+                        }
+                        if ([known[@"dec"] boolValue]) return done(nil, known[@"r"]);
                         [IBServices probeStream:streamURL headers:headers done:^(IBStreamVerdict verdict, NSString *reason) {
+                            verdict = TrustVerified(verdict, reason, verified);
                             IBStoreChannelCheck(streamURL, verdict, reason);  // a failed tune also hides it next time
+                            if (verdict == IBStreamIncompatible && relay) {
+                                media.note = @"Converted by the conversion server";
+                                media.headers = nil;
+                                return done(relay, nil);
+                            }
+                            media.headers = headers;
+                            media.note = nil;
                             done(verdict == IBStreamPlayable ? streamURL : nil, reason);
                         }];
+                    };
+                    m.onFail = ^(IBMedia *media, NSString *message) {
+                        // Plays but can't be decoded (e.g. a High-profile stream the A4 refuses):
+                        // hide it from the list next time.
+                        if (media.headers == nil && media.note.length) return;  // already through the conversion server
+                        if ([message rangeOfString:@"decode"].location != NSNotFound || [message rangeOfString:@"not supported"].location != NSNotFound) {
+                            IBStoreDecodeFailure(streamURL, [NSString stringWithFormat:@"this channel can't be decoded by the iPhone 4 (%@)", message]);
+                        }
                     };
                     m.artworkURL = [c[@"logo"] length] ? c[@"logo"] : nil;
                     [queue addObject:m];
@@ -635,7 +730,7 @@ static NSString *ShortReason(NSDictionary *check) {
                     }];
                     i.color = IBColor(0x14303A);
                     i.fitImage = YES;
-                    [channels addObject:@{@"url": streamURL, @"headers": headers ?: @{}, @"group": group, @"item": i}];
+                    [channels addObject:@{@"url": streamURL, @"headers": headers ?: @{}, @"group": group, @"item": i, @"verified": @(verified)}];
                 }
             }
             IBChannelChecker *checker = [IBChannelChecker new];
@@ -649,13 +744,57 @@ static NSString *ShortReason(NSDictionary *check) {
     }];
 }
 
-+ (IBPage *)rootPage {
-    NSString *custom = [IBSettings get:@"iptvURL"];
+// Playlists: the ones in the "iptvURL" setting (separated by new lines, ";" or "|";
+// an optional name after the address), then iBox's selection for the country
+// (channels verified on an iPhone 4, bundled) and the full iptv-org list.
++ (NSArray *)playlists {
+    NSMutableArray *lists = [NSMutableArray array];
+    NSCharacterSet *seps = [NSCharacterSet characterSetWithCharactersInString:@";|\n\r"];
+    for (NSString *raw in [[IBSettings get:@"iptvURL"] ?: @"" componentsSeparatedByCharactersInSet:seps]) {
+        NSString *entry = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!entry.length) continue;
+        NSRange space = [entry rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSString *url = space.location == NSNotFound ? entry : [entry substringToIndex:space.location];
+        NSString *name = space.location == NSNotFound ? nil
+            : [[entry substringFromIndex:space.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![url hasPrefix:@"http"]) url = [@"http://" stringByAppendingString:url];
+        if (!name.length) {
+            NSURL *u = [NSURL URLWithString:url];
+            name = [NSString stringWithFormat:@"%@ \u2014 %@", u.host ?: url, [u.lastPathComponent stringByDeletingPathExtension] ?: @""];
+        }
+        [lists addObject:@{@"url": url, @"title": name}];
+    }
     NSString *cc = [[IBServices country] lowercaseString];
-    NSString *url = custom.length ? custom : [NSString stringWithFormat:@"https://iptv-org.github.io/iptv/countries/%@.m3u", cc];
-    IBPage *channels = [self pageForPlaylist:url title:@"Live TV"];
-    channels.emptyText = @"Set a playlist URL in Settings, or play any .m3u link from the remote.";
-    return channels;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:IBResourcePath([NSString stringWithFormat:@"iptv-%@.m3u", cc])]) {
+        [lists addObject:@{@"url": [NSString stringWithFormat:@"http://127.0.0.1:8080/playlist/%@.m3u", cc],
+                           @"title": [NSString stringWithFormat:@"%@ \u2014 iBox selection", [cc uppercaseString]],
+                           @"subtitle": @"Channels checked on an iPhone 4"}];
+    }
+    [lists addObject:@{@"url": [NSString stringWithFormat:@"https://iptv-org.github.io/iptv/countries/%@.m3u", cc],
+                       @"title": [NSString stringWithFormat:@"%@ \u2014 all channels (iptv-org)", [cc uppercaseString]],
+                       @"subtitle": @"Unchecked: some may be offline"}];
+    return lists;
+}
+
++ (IBPage *)rootPage {
+    IBPage *page = [IBPage pageWithTitle:@"Live TV" shape:IBShapeRow loader:^(IBPage *p, IBPageDone done) {
+        NSArray *lists = [self playlists];  // re-read: a playlist may have been added in Settings
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSDictionary *l in lists) {
+            IBItem *i = [IBItem itemWithTitle:l[@"title"] subtitle:l[@"subtitle"] ?: l[@"url"] image:nil action:^{
+                IBPage *channels = [self pageForPlaylist:l[@"url"] title:l[@"title"]];
+                channels.emptyText = @"No channels in this playlist.";
+                [[IBTV shared] pushPage:channels];
+            }];
+            [items addObject:[i withShape:IBShapeRow]];
+        }
+        [items addObject:[[IBItem itemWithTitle:@"Add a playlist\u2026" subtitle:@"Settings \u203A Live TV playlists, or the web remote" image:nil action:^{
+            [[IBTV shared] pushPage:[IBServices settingsPage]];
+        }] withShape:IBShapeRow]];
+        done(items, nil);
+    }];
+    page.reloadOnShow = YES;
+    return page;
 }
 
 @end

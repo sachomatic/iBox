@@ -63,6 +63,7 @@ typedef void (^IBResolveDone)(NSString *url, NSString *error);
 @property (nonatomic, strong) NSMutableDictionary *proxyParams;  // HLS choices for the proxy (ib_audio, ib_maxh)
 // event: "start", "progress", "pause", "stop"; position in seconds
 @property (nonatomic, copy) void (^onEvent)(IBMedia *media, NSString *event, NSTimeInterval position, BOOL paused);
+@property (nonatomic, copy) void (^onFail)(IBMedia *media, NSString *message);  // playback failed (e.g. undecodable)
 + (instancetype)mediaWithTitle:(NSString *)title url:(NSString *)url;
 @end
 

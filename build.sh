@@ -84,7 +84,7 @@ if [ ! -f "$TLS/server.key.der" ]; then
 fi
 
 # 4. Bundle.
-cp "$ROOT/res/Info.plist" "$ROOT/res/remote.html" "$ROOT/res/cast.html" "$ROOT/res/ytshim.js" "$ROOT/res/msebridge.js" "$ROOT/res/cacert.pem" \
+cp "$ROOT/res/Info.plist" "$ROOT/res/remote.html" "$ROOT/res/cast.html" "$ROOT/res/ytshim.js" "$ROOT/res/msebridge.js" "$ROOT"/res/iptv-*.m3u "$ROOT/res/cacert.pem" \
    "$ROOT"/res/Icon*.png "$ROOT"/res/Default*.png "$TLS/server.crt.der" "$TLS/server.key.der" "$APP/"
 printf 'APPL????' > "$APP/PkgInfo"
 chmod 644 "$APP"/*.*  # the app runs as "mobile" and must read its (throwaway, LAN-only) TLS key
@@ -94,14 +94,16 @@ chmod 644 "$APP"/*.*  # the app runs as "mobile" and must read its (throwaway, L
 "$CC" $TARGET -fuse-ld="$TC/ld" -O2 -framework CoreFoundation -o "$WORK/ibox-launch" "$ROOT/src/launcher/ibox-launch.c" \
     2>&1 | grep -v -e "built for iOS Simulator" -e "is deprecated" || true
 "$LDID" -S"$ROOT/res/launcher.entitlements" "$WORK/ibox-launch"
+"$CC" $TARGET -fuse-ld="$TC/ld" -O2 -framework CoreFoundation -framework IOKit -lgcc_s.1 -o "$WORK/ibox-power" "$ROOT/src/launcher/ibox-power.c"     2>&1 | grep -v -e "built for iOS Simulator" -e "is deprecated" || true
+"$LDID" -S"$ROOT/res/launcher.entitlements" "$WORK/ibox-power"
 
 # 6. Debian package (gzip: iOS 6's dpkg predates xz/zstd).
 DEB="$WORK/deb"
 rm -rf "$DEB"
 mkdir -p "$DEB/DEBIAN" "$DEB/Applications" "$DEB/usr/bin" "$DEB/Library/LaunchDaemons"
 cp -R "$APP" "$DEB/Applications/"
-cp "$WORK/ibox-launch" "$DEB/usr/bin/"
-cp "$ROOT/res/com.ibox.watchdog.plist" "$DEB/Library/LaunchDaemons/"
+cp "$WORK/ibox-launch" "$WORK/ibox-power" "$DEB/usr/bin/"
+cp "$ROOT/res/com.ibox.watchdog.plist" "$ROOT/res/com.ibox.charge.plist" "$DEB/Library/LaunchDaemons/"
 cat > "$DEB/DEBIAN/control" <<EOF
 Package: com.ibox.tv
 Name: iBox
@@ -115,16 +117,19 @@ Description: Turns an iPhone 4 + Apple AV adapter into a TV box (Jellyfin, YouTu
 EOF
 cat > "$DEB/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
-chmod 755 /usr/bin/ibox-launch
-chmod 644 /Library/LaunchDaemons/com.ibox.watchdog.plist
+chmod 755 /usr/bin/ibox-launch /usr/bin/ibox-power
+chmod 644 /Library/LaunchDaemons/com.ibox.watchdog.plist /Library/LaunchDaemons/com.ibox.charge.plist
 su mobile -c /usr/bin/uicache 2>/dev/null || /usr/bin/uicache 2>/dev/null
 launchctl unload /Library/LaunchDaemons/com.ibox.watchdog.plist 2>/dev/null
 launchctl load /Library/LaunchDaemons/com.ibox.watchdog.plist 2>/dev/null
+launchctl unload /Library/LaunchDaemons/com.ibox.charge.plist 2>/dev/null
+launchctl load /Library/LaunchDaemons/com.ibox.charge.plist 2>/dev/null
 exit 0
 EOF
 cat > "$DEB/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 launchctl unload /Library/LaunchDaemons/com.ibox.watchdog.plist 2>/dev/null
+launchctl unload /Library/LaunchDaemons/com.ibox.charge.plist 2>/dev/null
 killall iBox 2>/dev/null
 exit 0
 EOF

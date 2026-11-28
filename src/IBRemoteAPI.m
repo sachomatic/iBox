@@ -257,6 +257,25 @@ static NSString *RewritePlaylist(NSString *text, NSURL *base, NSDictionary *head
             if (!capped.count) capped = @[[ok sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"height" ascending:YES]]].firstObject];
             ok = capped;
         }
+        // One variant only: the best the A4 takes (up to 720p, at most ~5 Mbps). iOS 6
+        // replays a few seconds and stutters at every quality switch, and its rate
+        // adaptation sometimes settles on a 144p variant.
+        NSArray *withVideo = [ok filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *v, NSDictionary *b) {
+            NSString *l = lines[[v[@"line"] unsignedIntegerValue]];
+            BOOL hasCodecs = [l rangeOfString:@"CODECS="].location != NSNotFound;
+            return [v[@"height"] intValue] > 0 || !hasCodecs || [[l lowercaseString] rangeOfString:@"avc"].location != NSNotFound;
+        }]];
+        if (withVideo.count && withVideo.count < ok.count) ok = withVideo;  // never pick an audio-only variant
+        if (ok.count > 1) {
+            NSArray *byQuality = [ok sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"height" ascending:NO],
+                                                                     [NSSortDescriptor sortDescriptorWithKey:@"bw" ascending:NO]]];
+            NSDictionary *pick = nil;
+            for (NSDictionary *v in byQuality) {
+                if ([v[@"bw"] longLongValue] <= 5500000) { pick = v; break; }
+            }
+            if (!pick) pick = [ok sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"bw" ascending:YES]]].firstObject;
+            ok = @[pick];
+        }
     }
     for (NSDictionary *v in variants) {
         if (![ok containsObject:v]) {
@@ -313,6 +332,21 @@ static id OnMain(id (^block)(void)) {
 
 + (void)installRoutes:(IBHTTPServer *)s {
     [IBMSE installRoutes:s];
+    // Jellyfin sign-in and home-page requests: status codes and counts only.
+    [s route:@"GET" path:@"/api/debug/jellyfin" handler:^(IBHTTPRequest *r, IBHTTPConnection *c) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSDictionary *report = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [IBJellyfin diagnose:^(NSDictionary *d) { report = d; dispatch_semaphore_signal(sem); }];
+        });
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+        [c sendJSON:report ?: @{@"error": @"timed out"}];
+    }];
+    // Channel lists bundled with iBox (res/iptv-<cc>.m3u), as /playlist/<cc>.m3u.
+    [s route:@"GET" path:@"/playlist/*" handler:^(IBHTTPRequest *r, IBHTTPConnection *c) {
+        NSString *name = [[r.path lastPathComponent] stringByReplacingOccurrencesOfString:@".." withString:@""];
+        [self serveResource:[@"iptv-" stringByAppendingString:name] type:@"audio/x-mpegurl" on:c];
+    }];
     [s route:@"GET" path:@"/" handler:^(IBHTTPRequest *r, IBHTTPConnection *c) {
         [self serveResource:@"remote.html" type:@"text/html; charset=utf-8" on:c];
     }];

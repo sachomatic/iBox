@@ -1,0 +1,15 @@
+[Unit]
+Description=iBox relay: live conversion for the iPhone 4 and cleaned IPTV lists
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/ibox-relay/ibox-relay.py
+Restart=always
+RestartSec=3
+Nice=5
+User=ibox-relay
+StateDirectory=ibox-relay
+
+[Install]
+WantedBy=multi-user.target

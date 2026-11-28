@@ -16,12 +16,12 @@ Release 1.0: [download the .deb](https://github.com/sachomatic/iBox/releases/tag
 | **Spotify** | Open any playlist, album, artist or track link, search (with your own client ID), and a "recently opened" list. Each track plays **in full as its YouTube video**; Spotify's 30-second preview is used only if YouTube has no match. |
 | **Screen sharing** | **Browser cast:** open `https://<iphone-ip>:8443/cast` on a computer and share a screen, window or tab. **VNC viewer:** works with Android (droidVNC-NG), Windows (TightVNC/UltraVNC), macOS and Linux. Supports Raw, CopyRect, Hextile, Zlib and ZRLE. |
 | **Radio** | More than 30,000 stations from radio-browser.info: popular in your country, worldwide, by genre, and search. |
-| **Live TV** | Free IPTV channels (iptv-org playlist for your country) or any M3U playlist, grouped by category. |
+| **Live TV** | **iBox selection**: a French list where every channel was played and checked on an iPhone 4 (one working stream per channel, best quality the phone takes, no quality switching). Also the full iptv-org list for your country, and **as many M3U playlists of your own** as you want. Channels the iPhone 4 can't decode can be converted by an optional server (`tools/ipad`). |
 | **Play a link** | Any `.mp4` / `.m3u8` / `.mp3` / `.m3u` / YouTube / Spotify URL, from the TV or the remote. |
 | **Remotes** | **iPhone screen as a trackpad:** drag to move, tap = OK, two fingers = Back, hold = Home. **Web remote:** `http://<iphone-ip>:8080` on any phone or computer, with D-pad, live typing, search, link casting, now playing with seek, volume and settings. **Keyboard:** arrow keys work in the web remote. |
 | **Player options** | Press **Down**, or the **Options** button on the iPhone remote or the web remote, while a video plays (the info bar shows the hint): audio language, subtitles, quality and picture (fit / fill / stretch). See [Player options](#player-options). |
 | **Screensaver** | After 5 idle minutes on menus or the music screen (never over a video), the TV goes black with a dim clock that moves every 8 s, to spare old TVs. Any key wakes it without acting. Settings › Screensaver: Off / 2 / 5 / 10 / 15 min (`screensaver` setting). |
-| **Battery** | Charge level next to the clock (and in the web remote), with warnings on the TV at 20 %, 10 % and 5 % when the iPhone isn't plugged in. |
+| **Battery** | Charge level next to the clock (and in the web remote), with warnings on the TV at 20 %, 10 % and 5 % when the iPhone isn't plugged in. **Battery care**: on the charger, iBox keeps the battery around 80 % instead of 100 % (see below). |
 | **Extras** | Clock (local time from your IP), live weather, queue with next/previous, background audio, Bonjour, auto-start and relaunch (watchdog), and the phone screen dims while the TV is in use. |
 
 ## Hardware
@@ -122,6 +122,39 @@ preview is used only when YouTube has no match.
 
 ### Live TV channels
 
+**Lists.** Live TV opens on a list of playlists:
+* your own playlists: Settings › Live TV playlists (separate them with `;`), or one per line in
+  the web remote. An optional name can follow the address after a space;
+* **FR — iBox selection** (`res/iptv-fr.m3u`, served by iBox at `/playlist/fr.m3u`): 157 channels, each one played on an iPhone 4 with a picture and no stall (November 2026). Out of the 223 channels in iptv-org's French list, 32 more only have streams the A4 can't decode (they play through the conversion server below) and 32 have no working stream at all;
+* **FR — all channels (iptv-org)**: the raw list, unchecked.
+
+**How the selection is made.** `tools/ipad/ibox-relay.py curate fr` takes every French channel of
+iptv-org and **every known address of each channel** (iptv-org's `streams.json`), tests them
+from France with ffprobe and keeps the best one. `tools/sweep_channels.py` then plays each channel
+on the iPhone, requires a decoded picture and watches 15 s more for stalls (smooth = clock at
+≥ 0.85×, no stall). Only channels that pass go into the bundled list. Rebuild it from time to time:
+
+```bash
+python tools/ipad/ibox-relay.py curate fr --out /tmp/curate
+python tools/sweep_channels.py http://<iphone-ip>:8080 file-or-url-of-the-list sweep.json
+```
+
+**No 144p, no stutter.** For HLS masters the proxy now keeps a **single variant**: the best one
+the A4 takes (up to 720p, at most about 5.5 Mbps). iOS 6 replays a few seconds and stutters at
+each quality switch, and its rate adaptation could settle on a 144p variant. The player's
+Options › Quality still lists the other heights.
+
+**High profile.** The A4 is specified for H.264 Baseline/Main up to level 3.1, but plays many
+High-profile 720p streams. iBox now tries them (setting `a4HighProfile` = `0` turns that off); a
+channel that then fails to decode on the phone is hidden from the list.
+
+**Conversion server (optional).** Channels that only exist in formats the A4 can't decode
+(1080p-only, HEVC, 720p at 50 fps…) can be converted live to 720p H.264 Main by a small service
+on a home server. On an iPad 5 running Debian, 1080p → 720p runs at 1.8× real time.
+Install it with `sudo sh tools/ipad/install.sh` on the server, then set Settings › Conversion
+server to `http://<server>:8097`. iBox then plays such channels through it instead of hiding
+them. The service also rebuilds the cleaned list every night (`/playlist/fr.m3u` on the server).
+
 Free IPTV lists mix in many streams the iPhone 4 can't play. Before playing an HLS channel,
 iBox checks the actual stream (`src/IBStreamProbe.m`):
 1. its playlist;
@@ -199,7 +232,16 @@ The A4 decodes **H.264 Main/Baseline up to 720p30** with AAC or MP3 audio, in MP
 can't decode H.264 High profile, HEVC, VP9 or AV1. Jellyfin transcodes for you. Direct links in
 other formats show "format not supported by the iPhone 4".
 
-## Build and install (from Windows with WSL, or Linux)
+## Build and install (from Windows with WSL or Docker, or Linux)
+
+**With Docker** (no Linux needed):
+
+```bash
+docker build -t ibox-tc -f tools/docker/Dockerfile .
+docker run --rm -v "$PWD:/src" -v ibox-build:/build ibox-tc   # -> dist/ibox.deb
+```
+
+**On Linux / WSL:**
 
 ```bash
 bash tools/setup-toolchain.sh        # once: Theos Linux toolchain + iOS 10.3/9.3 SDKs into ~/ibox-tc
@@ -220,8 +262,22 @@ python tools/usbproxy.py 22022:22 28080:8080
 IBOX_HOST=root@127.0.0.1 IBOX_PORT=22022 bash deploy.sh
 ```
 
-The package installs `/Applications/iBox.app`, `/usr/bin/ibox-launch` and the
-`com.ibox.watchdog` LaunchDaemon. The watchdog runs outside the app and:
+The package installs `/Applications/iBox.app`, `/usr/bin/ibox-launch`, `/usr/bin/ibox-power`
+and two LaunchDaemons.
+
+**Battery care** (`com.ibox.charge`, root, `ibox-power limit`). A box lives on its charger, and a
+battery kept at 100 % ages fast. It uses two power-manager requests that iOS 6 supports:
+* above the limit (on the charger), **DisableInflow**: the phone runs from its battery down to
+  the limit;
+* at the limit, **ChargeInhibit**: no charging, the phone runs from the charger and the battery
+  stays put;
+* at the lower limit (e.g. after time unplugged), it charges again.
+
+Settings › Battery care: 80/50 (default), 90/60, 70/40 or Off. The TV shows "80 % care" when
+charging is paused. `ibox-power status` prints level, charging state and current; the state is in
+`/tmp/ibox-charge`.
+
+The `com.ibox.watchdog` LaunchDaemon runs outside the app and:
 * brings iBox back whenever the phone is on its home screen (after a crash or reboot);
 * pings iBox every 15 s while it is on screen, and restarts it if it stays frozen for about a minute;
 * serves a restart page at `http://<iphone-ip>:8081`. It works even when iBox is frozen,

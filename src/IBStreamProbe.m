@@ -83,7 +83,7 @@ static NSString *Absolute(NSString *uri, NSURL *base) {
 
 static NSString *const kNeeds = @"which the iPhone 4 can't decode (it needs H.264 Main/Baseline up to 720p)";
 
-static IBStreamVerdict CodecVerdict(IBTSInfo ts, NSString **reason);
+static IBStreamVerdict CodecVerdict(IBTSInfo ts, int knownHeight, NSString **reason);
 
 // Not an .m3u8 URL: look at what the server actually sends.
 static IBStreamVerdict ProbeOther(NSString *url, NSDictionary *headers, NSString **reason, NSString **hlsText) {
@@ -101,7 +101,7 @@ static IBStreamVerdict ProbeOther(NSString *url, NSDictionary *headers, NSString
     if (n >= 376 && (b[0] == 0x47 || b[188] == 0x47)) {
         IBTSInfo ts;
         ParseTS(b, n, &ts);
-        IBStreamVerdict v = CodecVerdict(ts, reason);
+        IBStreamVerdict v = CodecVerdict(ts, 0, reason);
         if (v != IBStreamPlayable) return v;
         *reason = @"this channel is a raw MPEG-TS stream (not HLS), which iOS can't play";
         return IBStreamIncompatible;
@@ -120,6 +120,10 @@ static IBStreamVerdict ProbeSync(NSString *url, NSDictionary *headers, NSString 
     NSError *error = nil;
     IBHTTPResponse *master = Fetch(url, headers, 4 * 1024 * 1024, &error);
     NSInteger status = master.status;
+    if (status == 429 || status == 503) {  // rate-limited or busy: temporary, check again soon
+        *reason = [NSString stringWithFormat:@"the channel's server is busy (HTTP %ld), try again in a moment", (long)status];
+        return IBStreamUnreachable;
+    }
     if (status == 401 || status == 403 || status == 451) {
         *reason = [NSString stringWithFormat:@"the channel refused the connection (HTTP %ld): it is geo-blocked, protected or offline", (long)status];
         return IBStreamBlocked;
@@ -132,6 +136,7 @@ static IBStreamVerdict ProbeSync(NSString *url, NSDictionary *headers, NSString 
     // 1. Master playlist: iOS starts with the first variant the proxy leaves in.
     NSArray *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
     NSString *chosen = nil, *firstProblem = nil;
+    int chosenHeight = 0;  // from RESOLUTION: level 4.0 is only allowed when it is known to be <= 720p
     BOOL isMaster = NO;
     for (NSUInteger i = 0; i < lines.count; i++) {
         if (![lines[i] hasPrefix:@"#EXT-X-STREAM-INF"]) continue;
@@ -143,7 +148,14 @@ static IBStreamVerdict ProbeSync(NSString *url, NSDictionary *headers, NSString 
             if (l.length && ![l hasPrefix:@"#"]) uri = l;
         }
         if (problem) { if (!firstProblem) firstProblem = problem; continue; }
-        if (uri && !chosen) chosen = Absolute(uri, master.url);
+        if (uri && !chosen) {
+            chosen = Absolute(uri, master.url);
+            NSRange r = [lines[i] rangeOfString:@"RESOLUTION="];
+            if (r.location != NSNotFound) {
+                NSArray *wh = [[[lines[i] substringFromIndex:NSMaxRange(r)] componentsSeparatedByString:@","][0] componentsSeparatedByString:@"x"];
+                if (wh.count == 2) chosenHeight = [wh[1] intValue];
+            }
+        }
     }
     if (isMaster && !chosen) {
         *reason = [NSString stringWithFormat:@"this channel only sends %@, %@", firstProblem ?: @"unsupported video", kNeeds];
@@ -246,19 +258,21 @@ static IBStreamVerdict ProbeSync(NSString *url, NSDictionary *headers, NSString 
     }
     IBTSInfo ts;
     ParseTS(body.bytes, body.length, &ts);
-    return CodecVerdict(ts, reason);
+    return CodecVerdict(ts, chosenHeight, reason);
 }
 
-static IBStreamVerdict CodecVerdict(IBTSInfo ts, NSString **reason) {
+static IBStreamVerdict CodecVerdict(IBTSInfo ts, int knownHeight, NSString **reason) {
     if (ts.videoType == 0x24) { *reason = [NSString stringWithFormat:@"this channel sends HEVC video, %@", kNeeds]; return IBStreamIncompatible; }
     if (ts.videoType == 0x01 || ts.videoType == 0x02) { *reason = [NSString stringWithFormat:@"this channel sends MPEG-2 video, %@", kNeeds]; return IBStreamIncompatible; }
     if (ts.videoType == 0x10) { *reason = [NSString stringWithFormat:@"this channel sends MPEG-4 Part 2 video, %@", kNeeds]; return IBStreamIncompatible; }
-    if (ts.profile && ts.profile != 66 && ts.profile != 77) {
+    if (ts.profile && ts.profile != 66 && ts.profile != 77 && !(ts.profile == 100 && IBAllowHighProfile())) {
         *reason = [NSString stringWithFormat:@"this channel only sends %@, %@",
                    ts.profile == 100 ? @"H.264 High profile video" : [NSString stringWithFormat:@"H.264 profile %d video", ts.profile], kNeeds];
         return IBStreamIncompatible;
     }
-    if (ts.level > 31) {
+    // 1080p is always level 4.0 or more, and a segment doesn't say its size: allow 4.0 only
+    // when the playlist says the picture is at most 720p.
+    if (ts.level > 31 && !(IBAllowHighProfile() && ts.level <= 40 && knownHeight > 0 && knownHeight <= 720)) {
         *reason = [NSString stringWithFormat:@"this channel only sends H.264 level %.1f video, %@", ts.level / 10.0, kNeeds];
         return IBStreamIncompatible;
     }

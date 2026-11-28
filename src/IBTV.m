@@ -168,6 +168,7 @@ IBKey IBKeyFromName(NSString *name, BOOL *ok) {
 @interface IBBatteryView : UIView
 @property (nonatomic) float level;     // 0...1, < 0 unknown
 @property (nonatomic) BOOL charging;
+@property (nonatomic) BOOL caring;     // charging paused by battery care (on the charger, at the limit)
 @property (nonatomic, strong) UILabel *label;
 @end
 
@@ -190,7 +191,7 @@ IBKey IBKeyFromName(NSString *name, BOOL *ok) {
     self.label.frame = CGRectMake(0, 0, self.bounds.size.width - iw - h * 0.25, h);
 }
 - (void)update {
-    self.label.text = self.level < 0 ? @"" : [NSString stringWithFormat:@"%d%%", (int)roundf(self.level * 100)];
+    self.label.text = self.level < 0 ? @"" : [NSString stringWithFormat:self.caring ? @"%d%% care" : @"%d%%", (int)roundf(self.level * 100)];
     self.label.textColor = self.level >= 0 && self.level <= 0.2f && !self.charging ? IBColor(0xFF6B6B) : IBColor(0xC9D1E6);
     [self setNeedsDisplay];
 }
@@ -210,12 +211,12 @@ IBKey IBKeyFromName(NSString *name, BOOL *ok) {
     if (self.level >= 0) {
         CGRect inner = CGRectInset(body, outline.lineWidth + 1.5f, outline.lineWidth + 1.5f);
         inner.size.width = MAX(1, inner.size.width * MIN(1, self.level));
-        UIColor *fill = self.charging ? IBColor(0x1ED760) : self.level <= 0.2f ? IBColor(0xFF4D4F)
+        UIColor *fill = self.caring ? IBColor(0x2EC4B6) : self.charging ? IBColor(0x1ED760) : self.level <= 0.2f ? IBColor(0xFF4D4F)
                       : self.level <= 0.5f ? IBColor(0xF5B83D) : IBColor(0xEEF1F8);
         [fill setFill];
         UIRectFill(inner);
     }
-    if (self.charging) {  // lightning bolt
+    if (self.charging && !self.caring) {  // lightning bolt
         CGFloat x = CGRectGetMidX(body), y = CGRectGetMidY(body), u = bh * 0.42;
         UIBezierPath *bolt = [UIBezierPath bezierPath];
         [bolt moveToPoint:CGPointMake(x + u * 0.25, y - u)];
@@ -521,8 +522,15 @@ NSDictionary *IBBatteryInfo(void) {
 - (void)batteryChanged {
     UIDevice *d = [UIDevice currentDevice];
     BOOL charging = d.batteryState == UIDeviceBatteryStateCharging || d.batteryState == UIDeviceBatteryStateFull;
+    // Battery care (ibox-power limit) pauses charging at the limit: on the charger, not draining.
+    NSString *care = [NSString stringWithContentsOfFile:@"/tmp/ibox-charge" encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+    NSDate *written = [[NSFileManager defaultManager] attributesOfItemAtPath:@"/tmp/ibox-charge" error:NULL].fileModificationDate;
+    BOOL caring = [care rangeOfString:@"paused=1"].location != NSNotFound && [care rangeOfString:@"external=1"].location != NSNotFound &&
+                  d.batteryState != UIDeviceBatteryStateUnplugged && written && [written timeIntervalSinceNow] > -120;
+    if (caring) charging = YES;
     self.battery.level = d.batteryLevel;
     self.battery.charging = charging;
+    self.battery.caring = caring;
     [self.battery update];
     CGFloat textW = [self.clockLabel.text ?: @"" sizeWithFont:self.clockLabel.font].width;
     CGRect b = self.battery.frame;

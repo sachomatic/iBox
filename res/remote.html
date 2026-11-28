@@ -27,8 +27,8 @@
   button:active { transform: scale(.96); background: #27304f; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.danger { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
-  input, select { font: inherit; color: var(--text); background: #0f1424; border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; width: 100%; min-width: 0; }
-  input:focus, select:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  input, select, textarea { font: inherit; color: var(--text); background: #0f1424; border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; width: 100%; min-width: 0; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); border-color: transparent; }
   .row { display: flex; gap: 8px; }
   .row > * { flex: 1; }
   .row > .shrink { flex: 0 0 auto; }
@@ -158,7 +158,14 @@
         <div class="field"><label>Spotify client ID</label><input name="spotifyClientId" autocapitalize="off"></div>
         <div class="field"><label>Client secret</label><input name="spotifyClientSecret" type="password"></div>
       </div>
-      <div class="field"><label>Live TV playlist (M3U)</label><input name="iptvURL" placeholder="Default: iptv-org for your country"></div>
+      <div class="field"><label>Live TV playlists (M3U), one per line &mdash; optional name after a space</label>
+        <textarea name="iptvURL" rows="3" placeholder="https://example.com/list.m3u My channels"></textarea></div>
+      <div class="field"><label>Conversion server (optional, for channels the iPhone 4 can't decode)</label><input name="relayServer" placeholder="http://192.168.1.78:8097"></div>
+      <div class="field"><label>Battery care</label><select name="chargeLimit">
+        <option value="80-50">Stop charging at 80 %, charge again below 50 %</option>
+        <option value="90-60">Stop at 90 %, charge again below 60 %</option>
+        <option value="70-40">Stop at 70 %, charge again below 40 %</option>
+        <option value="off">Off (charge to 100 %)</option></select></div>
       <div class="row">
         <div class="field"><label>Country code</label><input name="country" maxlength="2" placeholder="auto"></div>
         <div class="field"><label>Weather "lat,lon"</label><input name="weatherLocation" placeholder="auto"></div>
