@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static const int kAirPlayPort = 7000;
@@ -106,6 +107,9 @@ static BOOL Enabled(NSString *key) {
 
 /* ================= connections ================= */
 
+@class IBAirPlayConnection;
+static int StartTiming(IBAirPlayConnection *c, unsigned short remotePort);
+
 typedef struct {
     ib_conn *conn;
     char buf[16384];
@@ -116,6 +120,7 @@ typedef struct {
 @property (nonatomic) NSInteger socketId;
 @property (nonatomic, copy) NSString *peer;
 @property (nonatomic, copy) NSString *peerHost;
+@property (nonatomic, strong) NSData *peerAddress;  // struct sockaddr_storage, for the NTP timing requests
 @property (nonatomic) NSUInteger requestCount;
 @property (nonatomic) NSTimeInterval opened;
 @property (atomic) NSTimeInterval lastActivity;  // set by the event channel's thread too
@@ -765,6 +770,7 @@ static NSString *PeerString(const struct sockaddr_storage *ss, NSString **hostOu
     NSString *host = nil;
     c.peer = PeerString(ss, &host);
     c.peerHost = host;
+    c.peerAddress = [NSData dataWithBytes:ss length:sizeof *ss];
     c.fd = fd;
     c.writeLock = [NSLock new];
     c.opened = c.lastActivity = CFAbsoluteTimeGetCurrent();
@@ -937,7 +943,12 @@ static NSString *PeerString(const struct sockaddr_storage *ss, NSString **hostOu
     if (wantAirPlay) d[@"txtAirPlay"] = [IBAirPlayIdentity TXTData:[idn airplayTXT]];
     if (wantRAOP) d[@"txtRAOP"] = [IBAirPlayIdentity TXTData:[idn raopTXT]];
     if (type.length) return d;  // the qualifier request only wants the TXT record
+    return [self info:d full:cseq];
+}
 
+// The receiver description of GET /info (also returned by the iOS 27 session SETUP).
+- (NSMutableDictionary *)info:(NSMutableDictionary *)d full:(BOOL)full {
+    IBAirPlayIdentity *idn = [IBAirPlayIdentity shared];
     d[@"deviceID"] = idn.deviceID;
     d[@"macAddress"] = idn.deviceID;
     d[@"pk"] = idn.publicKey;
@@ -950,7 +961,7 @@ static NSString *PeerString(const struct sockaddr_storage *ss, NSString **hostOu
     d[@"keepAliveSendStatsAsBody"] = @YES;
     d[@"sourceVersion"] = [IBAirPlayIdentity sourceVersion];
     d[@"model"] = [IBAirPlayIdentity model];
-    if (!cseq) return d;
+    if (!full) return d;
 
     d[@"initialVolume"] = @0.0;
     NSMutableArray *latencies = [NSMutableArray array], *formats = [NSMutableArray array];
@@ -1061,7 +1072,20 @@ static NSString *PeerString(const struct sockaddr_storage *ss, NSString **hostOu
     [self route:@"SETUP" path:@"*" handler:^IBAirPlayResponse *(IBAirPlayRequest *req) {
         NSDictionary *p = IBDict([req plistBody]);
         BOOL mirror = [p[@"isScreenMirroringSession"] boolValue];
-        for (NSDictionary *st in IBArray(p[@"streams"])) if ([IBDict(st)[@"type"] intValue] == 110) mirror = YES;
+        NSArray *streams = IBArray(p[@"streams"]);
+        for (NSDictionary *st in streams) if ([IBDict(st)[@"type"] intValue] == 110) mirror = YES;
+        if (!mirror && !streams.count) {
+            // The session setup (no streams): recent iOS (AirPlay 1015.x) opens every
+            // session with it, casting included, and with combinedGetInfoWithControlSetup
+            // it skips GET /info and expects the receiver description here. Its ekey is
+            // only needed to decrypt mirroring/audio streams, which stay refused below.
+            int lport = StartTiming(req.connection, (unsigned short)[p[@"timingPort"] unsignedIntValue]);
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            if ([p[@"combinedGetInfoWithControlSetup"] boolValue]) [weakSelf info:d full:YES];
+            d[@"timingPort"] = @(lport > 0 ? lport : 0);
+            d[@"eventPort"] = @0;  // as UxPlay: no AirPlay 2 event connection
+            return [IBAirPlayResponse binaryPlist:d];
+        }
         NSString *msg = mirror ? @"AirPlay screen mirroring is not supported" : @"AirPlay audio is not supported yet";
         static NSTimeInterval last;
         NSTimeInterval now = CFAbsoluteTimeGetCurrent();
@@ -1120,3 +1144,81 @@ static NSString *PeerString(const struct sockaddr_storage *ss, NSString **hostOu
 }
 
 @end
+
+/* ---------- NTP timing for a session setup ---------- */
+
+// The session SETUP names the phone's NTP port: like an Apple TV (and UxPlay), iBox sends
+// it a RAOP timing request every 3 s from its own UDP port, given in the reply, until the
+// connection goes away. iBox doesn't use the clock (no audio or mirroring), but a sender
+// may expect the traffic. Replies are read and dropped.
+static int StartTiming(IBAirPlayConnection *c, unsigned short remotePort) {
+    if (!remotePort || c.peerAddress.length < sizeof(struct sockaddr)) return -1;
+    struct sockaddr_storage peer;
+    memset(&peer, 0, sizeof peer);
+    memcpy(&peer, c.peerAddress.bytes, MIN(c.peerAddress.length, sizeof peer));
+    int family = peer.ss_family;
+    socklen_t plen;
+    struct sockaddr_storage local;
+    memset(&local, 0, sizeof local);
+    if (family == AF_INET6) {
+        ((struct sockaddr_in6 *)&peer)->sin6_port = htons(remotePort);
+        plen = sizeof(struct sockaddr_in6);
+        struct sockaddr_in6 *l = (struct sockaddr_in6 *)&local;
+        l->sin6_len = sizeof *l;
+        l->sin6_family = AF_INET6;
+        l->sin6_addr = in6addr_any;
+    } else if (family == AF_INET) {
+        ((struct sockaddr_in *)&peer)->sin_port = htons(remotePort);
+        plen = sizeof(struct sockaddr_in);
+        struct sockaddr_in *l = (struct sockaddr_in *)&local;
+        l->sin_len = sizeof *l;
+        l->sin_family = AF_INET;
+        l->sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        return -1;
+    }
+    int fd = socket(family, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    socklen_t ll = plen;
+    if (bind(fd, (struct sockaddr *)&local, plen) != 0 || getsockname(fd, (struct sockaddr *)&local, &ll) != 0) {
+        close(fd);
+        return -1;
+    }
+    int lport = ntohs(family == AF_INET6 ? ((struct sockaddr_in6 *)&local)->sin6_port : ((struct sockaddr_in *)&local)->sin_port);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+
+    __weak IBAirPlayConnection *weakConn = c;
+    NSTimeInterval started = CFAbsoluteTimeGetCurrent();
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
+    dispatch_source_t rd = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, q);
+    dispatch_source_t tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    if (!rd || !tick) {
+        close(fd);
+        return -1;
+    }
+    dispatch_source_set_event_handler(rd, ^{
+        unsigned char junk[128];
+        while (recv(fd, junk, sizeof junk, 0) > 0) {}
+    });
+    dispatch_source_set_cancel_handler(rd, ^{ close(fd); });
+    dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, 0), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+    dispatch_source_set_event_handler(tick, ^{
+        if (!weakConn || CFAbsoluteTimeGetCurrent() - started > 6 * 3600) {
+            dispatch_source_cancel(tick);
+            dispatch_source_cancel(rd);
+            return;
+        }
+        // RAOP timing request: 0x80 0xd2, sequence 7, transmit time (NTP format) at 24.
+        unsigned char pkt[32] = { 0x80, 0xd2, 0x00, 0x07 };
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        uint32_t secs = htonl((uint32_t)tv.tv_sec + 2208988800u);
+        uint32_t frac = htonl((uint32_t)(((uint64_t)tv.tv_usec << 32) / 1000000));
+        memcpy(pkt + 24, &secs, 4);
+        memcpy(pkt + 28, &frac, 4);
+        sendto(fd, pkt, sizeof pkt, 0, (struct sockaddr *)&peer, plen);
+    });
+    dispatch_resume(rd);
+    dispatch_resume(tick);
+    return lport;
+}

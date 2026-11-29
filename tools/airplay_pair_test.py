@@ -245,6 +245,26 @@ def test_hardening(host, port, api_port):
     q = plistlib.dumps({"isScreenMirroringSession": True}, fmt=plistlib.FMT_BINARY)
     st, h, _ = c.request("SETUP", "rtsp://ibox/1", q, "application/x-apple-binary-plist")
     check("mirroring SETUP refused (501, so iOS fails fast)", st == "RTSP/1.0 501 Not Implemented", str(st))
+    # The session SETUP iOS 27 (AirPlay 1015.x) opens every session with: no streams,
+    # combinedGetInfoWithControlSetup -> the receiver description, a timing port, eventPort 0.
+    tsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    tsock.bind(("", 0))
+    tsock.settimeout(5)
+    q = plistlib.dumps({"et": 32, "timingProtocol": "NTP", "timingPort": tsock.getsockname()[1],
+                        "combinedGetInfoWithControlSetup": True, "eiv": bytes(16), "ekey": b"FPLY" + bytes(68),
+                        "sessionUUID": "11111111-2222-3333-4444-555555555555", "sourceVersion": "1015.5.1"},
+                       fmt=plistlib.FMT_BINARY)
+    st, h, body = c.request("SETUP", "rtsp://ibox/2", q, "application/x-apple-binary-plist")
+    r = plistlib.loads(body) if body else {}
+    check("session SETUP -> 200 with receiver info, timingPort and eventPort 0",
+          st == "RTSP/1.0 200 OK" and r.get("timingPort", 0) > 0 and r.get("eventPort") == 0
+          and "deviceID" in r and "features" in r and "displays" in r, f"{st} {sorted(r)}")
+    try:
+        pkt, src = tsock.recvfrom(64)
+        check("NTP timing request sent to the phone's timingPort", len(pkt) == 32 and pkt[:2] == b"\x80\xd2", pkt[:4].hex())
+    except socket.timeout:
+        check("NTP timing request sent to the phone's timingPort", False, "nothing within 5 s")
+    tsock.close()
     c.close()
 
     for method, path, length in (("POST", "/play", 3_000_000), ("PUT", "/photo", 40_000_000)):
