@@ -345,6 +345,72 @@ int ib_tls_error(ib_conn *c) {
     return e ? br_ssl_engine_last_error(e) : 0;
 }
 
+/* ---------- listening ---------- */
+
+int ib_listen(int port, int dual_stack) {
+    int on = 1, off = 0;
+    if (dual_stack) {
+        int fd = socket(AF_INET6, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+            struct sockaddr_in6 a6;
+            memset(&a6, 0, sizeof a6);
+#ifdef __APPLE__
+            a6.sin6_len = sizeof a6;
+#endif
+            a6.sin6_family = AF_INET6;
+            a6.sin6_port = htons((uint16_t)port);
+            a6.sin6_addr = in6addr_any;
+            if (bind(fd, (struct sockaddr *)&a6, sizeof a6) == 0 && listen(fd, 32) == 0) return fd;
+            close(fd);
+        }
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+#ifdef __APPLE__
+    addr.sin_len = sizeof addr;
+#endif
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(fd, 32) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int ib_port_alive(int port) {
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    if (probe < 0) return 1;  // can't tell: don't tear anything down
+    int on = 1;
+#ifdef SO_NOSIGPIPE
+    setsockopt(probe, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    fcntl(probe, F_SETFL, O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+#ifdef __APPLE__
+    addr.sin_len = sizeof addr;
+#endif
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int alive = connect(probe, (struct sockaddr *)&addr, sizeof addr) == 0;
+    if (!alive && errno == EINPROGRESS) {
+        struct pollfd pfd = { probe, POLLOUT, 0 };
+        int soerr = 1;
+        socklen_t len = sizeof soerr;
+        alive = poll(&pfd, 1, 500) == 1 && getsockopt(probe, SOL_SOCKET, SO_ERROR, &soerr, &len) == 0 && soerr == 0;
+    }
+    close(probe);
+    return alive;
+}
+
 void ib_close(ib_conn *c) {
     if (!c) return;
     // No close_notify round-trip: br_sslio_close() can block on a dead peer.

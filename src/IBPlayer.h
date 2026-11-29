@@ -24,4 +24,8 @@
 - (void)setCaptionsURL:(NSString *)url;    // subtitles drawn by iBox (WebVTT/SRT), nil = off
 @property (nonatomic, readonly) BOOL optionsOpen;
 - (NSDictionary *)state;
+// Cheap transport snapshot for remote senders (AirPlay /playback-info, polled every
+// second): media, ready, failed, position, duration, paused, rate, seeking, bufferEmpty,
+// bufferFull, likelyToKeepUp, loaded / seekable ([[start, duration]...]). nil when idle.
+- (NSDictionary *)playbackInfo;
 @end

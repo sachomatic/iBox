@@ -5,6 +5,7 @@
 #import "IBPlayer.h"
 #import "IBServices.h"
 #import "IBRemoteAPI.h"
+#import "airplay/IBAirPlayServer.h"
 #include <signal.h>
 
 /* ================= touch input → keys ================= */
@@ -329,6 +330,7 @@
     [IBRemoteAPI ensureServers];
     [self.bonjour stop];
     [self.bonjour publish];
+    [IBAirPlayServer republish];
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application {

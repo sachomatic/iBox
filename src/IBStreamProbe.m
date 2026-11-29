@@ -85,6 +85,104 @@ static NSString *const kNeeds = @"which the iPhone 4 can't decode (it needs H.26
 
 static IBStreamVerdict CodecVerdict(IBTSInfo ts, int knownHeight, NSString **reason);
 
+/* ---------- MP4 / QuickTime files (AirPlay sends phone videos and web MP4s) ---------- */
+
+typedef struct {
+    int hevc, av1, vp9, avc, mp4a, dolby;  // sample entries seen
+    int profile, level;                     // from avcC
+    int width, height;                      // of the first video sample entry
+} IBMP4Info;
+
+static uint32_t BE32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+// Sample descriptions inside (part of) a moov box: each is a box, so its fourcc follows a
+// plausible size, which rules out the same letters in ftyp brands or in media data.
+static void ScanMoov(const unsigned char *b, size_t n, IBMP4Info *info) {
+    for (size_t i = 4; i + 4 <= n; i++) {
+        const unsigned char *t = b + i;
+        if (!strchr("hdavme", t[0]) || !t[0]) continue;
+        uint32_t size = BE32(t - 4);
+        if (size < 8 || size > (1u << 24)) continue;
+        int visual = 0;
+        if (!memcmp(t, "hvc1", 4) || !memcmp(t, "hev1", 4) || !memcmp(t, "dvh1", 4) || !memcmp(t, "dvhe", 4)) { info->hevc = 1; visual = 1; }
+        else if (!memcmp(t, "av01", 4)) { info->av1 = 1; visual = 1; }
+        else if (!memcmp(t, "vp09", 4)) { info->vp9 = 1; visual = 1; }
+        else if (!memcmp(t, "avc1", 4) || !memcmp(t, "avc3", 4)) { info->avc = 1; visual = 1; }
+        else if (!memcmp(t, "avcC", 4) && i + 8 <= n && !info->profile) { info->profile = t[5]; info->level = t[7]; }
+        else if (!memcmp(t, "mp4a", 4)) info->mp4a = 1;
+        else if (!memcmp(t, "ac-3", 4) || !memcmp(t, "ec-3", 4)) info->dolby = 1;
+        // VisualSampleEntry: width and height 28 bytes after the type.
+        if (visual && size >= 86 && i + 32 <= n && !info->width) {
+            info->width = t[28] << 8 | t[29];
+            info->height = t[30] << 8 | t[31];
+        }
+    }
+}
+
+// Offset of the moov box, walking top-level boxes in `b` (the file from `base`): sets
+// *inBuffer when it starts there, else returns where the next unseen box starts (-1: none).
+static long long NextTopBox(const unsigned char *b, size_t n, long long base, BOOL *inBuffer) {
+    // 64-bit offsets: size_t is 32 bits on armv7, and an mdat over 4 GB (or a forged
+    // largesize of k * 2^32) must not wrap the walk or leave it in place.
+    unsigned long long off = 0;
+    *inBuffer = NO;
+    while (off + 8 <= n) {
+        unsigned long long size = BE32(b + off);
+        if (size == 1) {
+            if (off + 16 > n) return base + (long long)off;  // header cut: fetch from here
+            size = (unsigned long long)BE32(b + off + 8) << 32 | BE32(b + off + 12);
+            if (size < 16) return -1;
+        }
+        if (!memcmp(b + off + 4, "moov", 4)) { *inBuffer = YES; return base + (long long)off; }
+        if (size == 0) return -1;  // runs to the end of the file
+        if (size < 8) return -1;
+        if (size > (unsigned long long)LLONG_MAX - (unsigned long long)base - off) return -1;
+        off += size;
+    }
+    return base + (long long)off;  // the next box starts past this chunk
+}
+
+// Nil when the file looks playable (or can't be told), else why not.
+static NSString *MP4Problem(NSString *url, NSDictionary *headers, NSData *first) {
+    IBMP4Info info = {0};
+    NSData *chunk = first;
+    long long base = 0;
+    for (int hop = 0; hop < 3; hop++) {
+        BOOL inBuffer = NO;
+        long long at = NextTopBox(chunk.bytes, chunk.length, base, &inBuffer);
+        if (inBuffer) {
+            size_t start = (size_t)(at - base);
+            ScanMoov((const unsigned char *)chunk.bytes + start, chunk.length - start, &info);
+            break;
+        }
+        if (at < 0) break;
+        // moov after the media data (common for phone recordings): read it from there.
+        NSMutableDictionary *h = [headers ?: @{} mutableCopy];
+        h[@"Range"] = [NSString stringWithFormat:@"bytes=%lld-%lld", at, at + 262143];
+        NSError *error = nil;
+        IBHTTPResponse *r = Fetch(url, h, 262144, &error);
+        if (!r || r.status != 206 || r.body.length < 8) break;  // no range support: let AVPlayer try
+        chunk = r.body;
+        base = at;
+    }
+    if (!info.width && !info.hevc && !info.av1 && !info.vp9 && !info.avc) return nil;
+    int lo = MIN(info.width, info.height), hi = MAX(info.width, info.height);
+    NSString *size = info.width ? [NSString stringWithFormat:@" at %dx%d", info.width, info.height] : @"";
+    if (info.hevc) return [NSString stringWithFormat:@"this video is HEVC (H.265)%@, %@", size, kNeeds];
+    if (info.av1) return [NSString stringWithFormat:@"this video is AV1%@, %@", size, kNeeds];
+    if (info.vp9) return [NSString stringWithFormat:@"this video is VP9%@, %@", size, kNeeds];
+    if (lo > 720 || hi > 1280) return [NSString stringWithFormat:@"this video is %dx%d, larger than the 720p %@", info.width, info.height, kNeeds];
+    if (info.profile && info.profile != 66 && info.profile != 77 && !(info.profile == 100 && IBAllowHighProfile())) {
+        return [NSString stringWithFormat:@"this video is %@, %@",
+                info.profile == 100 ? @"H.264 High profile" : [NSString stringWithFormat:@"H.264 profile %d", info.profile], kNeeds];
+    }
+    if (info.level > 31 && !(IBAllowHighProfile() && info.level <= 40 && lo > 0 && lo <= 720)) {
+        return [NSString stringWithFormat:@"this video is H.264 level %.1f, %@", info.level / 10.0, kNeeds];
+    }
+    if (info.dolby && !info.mp4a) return @"this video only has Dolby Digital audio, which the iPhone 4 can't decode";
+    return nil;
+}
+
 // Not an .m3u8 URL: look at what the server actually sends.
 static IBStreamVerdict ProbeOther(NSString *url, NSDictionary *headers, NSString **reason, NSString **hlsText) {
     NSError *error = nil;
@@ -105,6 +203,14 @@ static IBStreamVerdict ProbeOther(NSString *url, NSDictionary *headers, NSString
         if (v != IBStreamPlayable) return v;
         *reason = @"this channel is a raw MPEG-TS stream (not HLS), which iOS can't play";
         return IBStreamIncompatible;
+    }
+    if (n >= 12 && (!memcmp(b + 4, "ftyp", 4) || !memcmp(b + 4, "moov", 4) || !memcmp(b + 4, "mdat", 4) ||
+                    !memcmp(b + 4, "wide", 4) || !memcmp(b + 4, "free", 4))) {
+        NSString *problem = MP4Problem(url, headers, r.body);
+        if (problem) {
+            *reason = problem;
+            return IBStreamIncompatible;
+        }
     }
     return IBStreamPlayable;  // MP4, MP3, AAC…: AVPlayer will try
 }

@@ -25,6 +25,7 @@ static void *kItemStatusContext = &kItemStatusContext;
 @property (nonatomic) NSInteger generation;
 @property (nonatomic) NSTimeInterval lastReport;
 @property (nonatomic) NSTimeInterval noPictureSince;  // playback position when we first saw sound without picture
+@property (nonatomic) NSInteger pendingSeeks;          // seeks AVPlayer has not finished (its clock lags meanwhile)
 
 
 @property (nonatomic, strong) UIView *root;
@@ -51,8 +52,6 @@ static void *kItemStatusContext = &kItemStatusContext;
 - (instancetype)init {
     if (!(self = [super init])) return nil;
     _mutableQueue = [NSMutableArray array];
-    _avPlayer = [[AVPlayer alloc] init];
-    _avPlayer.actionAtItemEnd = AVPlayerActionAtItemEndPause;
 
     _root = [[UIView alloc] init];
     _root.backgroundColor = [UIColor blackColor];
@@ -64,7 +63,7 @@ static void *kItemStatusContext = &kItemStatusContext;
     [_root addSubview:_backdrop];
 
     _surface = [[IBPlayerSurface alloc] init];
-    ((AVPlayerLayer *)_surface.layer).player = _avPlayer;
+    [self renewAVPlayer];
     ((AVPlayerLayer *)_surface.layer).videoGravity = AVLayerVideoGravityResizeAspect;
     [_root addSubview:_surface];
 
@@ -107,9 +106,6 @@ static void *kItemStatusContext = &kItemStatusContext;
     _spinner.hidesWhenStopped = YES;
     [_root addSubview:_spinner];
 
-    __weak IBPlayer *weakSelf = self;
-    _timeObserver = [_avPlayer addPeriodicTimeObserverForInterval:CMTimeMake(1, 2) queue:dispatch_get_main_queue()
-                                                       usingBlock:^(CMTime t) { [weakSelf tick]; }];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(itemEnded:)
                                                  name:AVPlayerItemDidPlayToEndTimeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(itemStalled:)
@@ -117,6 +113,37 @@ static void *kItemStatusContext = &kItemStatusContext;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(itemFailed:)
                                                  name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
     return self;
+}
+
+// A new AVPlayer for every item. iOS 6's AVPlayer, once it has played an HLS stream,
+// fails progressive files (-12783), and after a file it fails HLS (-11800), until the
+// app restarts; AirPlay senders mix both all the time.
+- (void)renewAVPlayer {
+    if (self.avPlayer) {
+        if (self.timeObserver) [self.avPlayer removeTimeObserver:self.timeObserver];
+        [self.avPlayer replaceCurrentItemWithPlayerItem:nil];
+    }
+    AVPlayer *p = [[AVPlayer alloc] init];
+    p.actionAtItemEnd = AVPlayerActionAtItemEndPause;
+    p.allowsAirPlayVideo = NO;  // iBox is the TV (and an AirPlay receiver): never route its own video elsewhere
+    __weak IBPlayer *weakSelf = self;
+    self.timeObserver = [p addPeriodicTimeObserverForInterval:CMTimeMake(1, 2) queue:dispatch_get_main_queue()
+                                                   usingBlock:^(CMTime t) { [weakSelf tick]; }];
+    self.avPlayer = p;
+    self.pendingSeeks = 0;
+    ((AVPlayerLayer *)self.surface.layer).player = p;
+}
+
+// While a seek runs, AVPlayer's currentTime shows the target, then the old time, then
+// where it landed (a keyframe): remote senders are told "seeking" instead.
+- (void)seekPlayerTo:(NSTimeInterval)seconds {
+    AVPlayer *p = self.avPlayer;
+    self.pendingSeeks++;
+    [p seekToTime:CMTimeMakeWithSeconds(seconds, 1) completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (p == self.avPlayer && self.pendingSeeks > 0) self.pendingSeeks--;
+        });
+    }];
 }
 
 - (UILabel *)label:(BOOL)bold {
@@ -292,6 +319,7 @@ static void *kItemStatusContext = &kItemStatusContext;
         self.playableURL = u.absoluteString;
         AVPlayerItem *item = [AVPlayerItem playerItemWithURL:u];
         self.item = item;
+        [self renewAVPlayer];
 
         [item addObserver:self forKeyPath:@"status" options:0 context:kItemStatusContext];
         [self.avPlayer replaceCurrentItemWithPlayerItem:item];
@@ -332,7 +360,7 @@ static void *kItemStatusContext = &kItemStatusContext;
             [self.spinner stopAnimating];
             IBMedia *m = self.currentMedia;
             if (m.startAt > 1) {
-                [self.avPlayer seekToTime:CMTimeMakeWithSeconds(m.startAt, 1)];
+                [self seekPlayerTo:m.startAt];
                 m.startAt = 0;
             }
             if (!self.userPaused) [self.avPlayer play];
@@ -368,6 +396,7 @@ static void *kItemStatusContext = &kItemStatusContext;
 
 - (void)itemEnded:(NSNotification *)n {
     if (n.object != self.item) return;
+    self.currentMedia.playedToEnd = YES;  // tells a natural end from Back near the end
     [self reportEvent:@"stop"];
     if (self.index + 1 < (NSInteger)self.mutableQueue.count) {
         self.index++;
@@ -457,7 +486,7 @@ static void *kItemStatusContext = &kItemStatusContext;
     if (!self.item || self.currentMedia.live) return;
     NSTimeInterval d = [self duration];
     if (d > 0) seconds = MIN(seconds, d - 2);
-    [self.avPlayer seekToTime:CMTimeMakeWithSeconds(MAX(0, seconds), 1)];
+    [self seekPlayerTo:MAX(0, seconds)];
     [self flashOSD];
 }
 
@@ -737,6 +766,29 @@ static NSString *HeightLabel(int h) { return [NSString stringWithFormat:@"%dp", 
         if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeVideo]) return YES;
     }
     return NO;
+}
+
+static NSArray *RangeList(NSArray *ranges) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSValue *v in ranges) {
+        CMTimeRange t = v.CMTimeRangeValue;
+        double s = CMTimeGetSeconds(t.start), d = CMTimeGetSeconds(t.duration);
+        if (!isnan(s) && !isnan(d) && !isinf(s) && !isinf(d)) [out addObject:@[@(s), @(d)]];
+    }
+    return out;
+}
+
+- (NSDictionary *)playbackInfo {
+    IBMedia *m = self.currentMedia;
+    if (!m) return nil;
+    AVPlayerItem *item = self.item;
+    BOOL ready = item.status == AVPlayerItemStatusReadyToPlay;
+    return @{@"media": m, @"ready": @(ready), @"failed": @(item.status == AVPlayerItemStatusFailed),
+             @"position": @([self position]), @"duration": @([self duration]), @"paused": @(self.userPaused),
+             @"rate": @(self.avPlayer.rate), @"seeking": @(self.pendingSeeks > 0), @"bufferEmpty": @(item.playbackBufferEmpty),
+             @"bufferFull": @(item.playbackBufferFull), @"likelyToKeepUp": @(item.playbackLikelyToKeepUp),
+             @"loaded": RangeList(item.loadedTimeRanges), @"seekable": RangeList(item.seekableTimeRanges),
+             @"picture": @(((AVPlayerLayer *)self.surface.layer).readyForDisplay)};
 }
 
 - (NSDictionary *)state {

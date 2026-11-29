@@ -390,21 +390,7 @@ static NSString *StatusText(NSInteger s) {
 }
 
 static int BindPort(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sin_len = sizeof addr;
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(fd, 32) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+    return ib_listen(port, 0);
 }
 
 - (BOOL)listenOnPort:(int)port tls:(BOOL)tls {
@@ -441,9 +427,14 @@ static int BindPort(int port) {
                 usleep(100000);
                 continue;
             }
-            if (lfd >= 0) close(lfd);
-            int nfd = BindPort(port);
-            @synchronized (self) { self.listeners[@(port)] = @(nfd); }
+            // Closed and rebound under the lock that ensureListening's shutdown takes, so
+            // its shutdown never lands on a number another socket got meanwhile.
+            int nfd;
+            @synchronized (self) {
+                if (lfd >= 0) close(lfd);
+                nfd = BindPort(port);
+                self.listeners[@(port)] = @(nfd);
+            }
             failures = 0;
             if (nfd < 0) sleep(1);
             else NSLog(@"iBox: server on port %d reopened", port);
@@ -455,29 +446,13 @@ static int BindPort(int port) {
     NSDictionary *listeners;
     @synchronized (self) { listeners = [self.listeners copy]; }
     for (NSNumber *port in listeners) {
-        int probe = socket(AF_INET, SOCK_STREAM, 0);
-        if (probe < 0) continue;
-        int on = 1;
-        setsockopt(probe, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
-        fcntl(probe, F_SETFL, O_NONBLOCK);
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof addr);
-        addr.sin_len = sizeof addr;
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons((uint16_t)port.intValue);
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        BOOL alive = connect(probe, (struct sockaddr *)&addr, sizeof addr) == 0;
-        if (!alive && errno == EINPROGRESS) {
-            struct pollfd pfd = { probe, POLLOUT, 0 };
-            int soerr = 1;
-            socklen_t len = sizeof soerr;
-            alive = poll(&pfd, 1, 500) == 1 && getsockopt(probe, SOL_SOCKET, SO_ERROR, &soerr, &len) == 0 && soerr == 0;
-        }
-        close(probe);
+        BOOL alive = ib_port_alive(port.intValue);
         if (!alive) {
             NSLog(@"iBox: server on port %@ is dead, restarting it", port);
             int fd = [listeners[port] intValue];
-            if (fd >= 0) shutdown(fd, SHUT_RDWR);  // wakes accept(), which then rebinds
+            @synchronized (self) {  // still the listener that was probed (the probe takes up to 500 ms)
+                if (fd >= 0 && [self.listeners[port] intValue] == fd) shutdown(fd, SHUT_RDWR);  // wakes accept(), which then rebinds
+            }
         }
     }
 }

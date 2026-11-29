@@ -3,6 +3,7 @@
 #import "IBTV.h"
 #import "IBPlayer.h"
 #import "IBRemoteAPI.h"
+#import "airplay/IBAirPlayServer.h"
 #import <CommonCrypto/CommonDigest.h>
 
 BOOL IBAllowHighProfile(void) {
@@ -102,7 +103,8 @@ static NSTimeZone *gGeoTimeZone;
 + (NSArray *)settingKeys {
     return @[@"jellyfinURL", @"jellyfinUser", @"jellyfinPassword", @"youtubeApiKey", @"spotifyClientId",
              @"spotifyClientSecret", @"iptvURL", @"country", @"weatherLocation", @"vncHosts", @"screensaver",
-             @"relayServer", @"chargeLimit", @"a4HighProfile"];
+             @"relayServer", @"chargeLimit", @"a4HighProfile",
+             @"airplayEnabled", @"airplayRAOP", @"airplayFeatures", @"airplayServerInfoFeatures"];
 }
 
 + (void)start {
@@ -260,6 +262,16 @@ static NSTimeZone *gGeoTimeZone;
     }] withShape:IBShapeRow];
 }
 
++ (IBItem *)airplayRow {
+    BOOL on = ![[IBSettings get:@"airplayEnabled"] isEqualToString:@"0"];
+    NSString *label = on ? @"On: iPhones and iPads list “iBox” in their AirPlay menu" : @"Off";
+    return [[IBItem itemWithTitle:@"AirPlay receiver" subtitle:[label stringByAppendingString:@"  —  OK to change"] image:nil action:^{
+        [IBSettings set:@"airplayEnabled" value:on ? @"0" : nil];  // unset = on (the web remote's "On")
+        [IBAirPlayServer reconfigure];
+        [[IBTV shared] reloadTopPage];
+    }] withShape:IBShapeRow];
+}
+
 + (IBPage *)settingsPage {
     IBPage *page = [IBPage pageWithTitle:@"Settings" shape:IBShapeRow loader:^(IBPage *p, IBPageDone done) {
         NSString *ip = IBLocalIPAddress();
@@ -272,6 +284,7 @@ static NSTimeZone *gGeoTimeZone;
             [self tvPictureRow],
             [self screensaverRow],
             [self batteryCareRow],
+            [self airplayRow],
             [[IBItem itemWithTitle:@"Reset" subtitle:@"Stops everything that plays and goes back to Home"
                              image:nil action:^{ [[IBTV shared] resetUI]; }] withShape:IBShapeRow],
             [[IBItem itemWithTitle:@"Restart the app" subtitle:@"If iBox itself is stuck: it closes and reopens in about 10 s"

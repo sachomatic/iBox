@@ -170,6 +170,16 @@
         <div class="field"><label>Country code</label><input name="country" maxlength="2" placeholder="auto"></div>
         <div class="field"><label>Weather "lat,lon"</label><input name="weatherLocation" placeholder="auto"></div>
       </div>
+      <div class="row">
+        <div class="field"><label>AirPlay receiver</label><select name="airplayEnabled">
+          <option value="">On</option><option value="0">Off</option></select></div>
+        <div class="field"><label>AirPlay audio service (_raop)</label><select name="airplayRAOP">
+          <option value="">Published</option><option value="0">Not published</option></select></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>AirPlay features (test)</label><input name="airplayFeatures" placeholder="0x527FFEF7,0x0" autocapitalize="off"></div>
+        <div class="field"><label>/server-info features (test)</label><input name="airplayServerInfoFeatures" placeholder="0x27F" autocapitalize="off"></div>
+      </div>
       <div class="field"><label>Saved VNC servers (one per line)</label><input name="vncHosts" placeholder="192.168.1.20:5900 secret"></div>
       <button class="primary" type="submit">Save</button>
       <div class="hint">Passwords are stored on the iPhone and never shown again.</div>

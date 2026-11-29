@@ -12,6 +12,7 @@ WORK="${IBOX_BUILD:-$HOME/ibox-build}"
 DIST="$ROOT/dist"
 VERSION="1.0-$(date +%Y%m%d%H%M)"
 BEARSSL="$ROOT/third_party/bearssl-0.6"
+MONOCYPHER="$ROOT/third_party/monocypher"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
 CC="$TC/clang"
@@ -37,7 +38,7 @@ for tool in "$CC" "$TC/ld" "$LDID"; do
 done
 [ -d "$SDK" ] || { echo "missing SDK: $SDK" >&2; exit 1; }
 
-mkdir -p "$WORK/obj/bearssl" "$WORK/obj/app" "$DIST"
+mkdir -p "$WORK/obj/bearssl" "$WORK/obj/monocypher" "$WORK/obj/app" "$DIST"
 
 # 1. BearSSL, compiled once.
 if [ ! -f "$WORK/libbearssl.a" ]; then
@@ -48,9 +49,20 @@ if [ ! -f "$WORK/libbearssl.a" ]; then
     "$TC/llvm-ar" rcs "$WORK/libbearssl.a" "$WORK"/obj/bearssl/*.o
 fi
 
+# 1b. Monocypher (Ed25519 / X25519 / SHA-512 for AirPlay pairing), rebuilt when it changes.
+MONO_LIB="$WORK/libmonocypher.a"
+if [ ! -f "$MONO_LIB" ] || [ -n "$(find "$MONOCYPHER" -newer "$MONO_LIB" -print -quit)" ]; then
+    echo "== Monocypher"
+    for f in "$MONOCYPHER"/*.c; do
+        "$CC" $TARGET -O2 -I"$MONOCYPHER" -c "$f" -o "$WORK/obj/monocypher/$(basename "${f%.c}").o"
+    done
+    rm -f "$MONO_LIB"
+    "$TC/llvm-ar" rcs "$MONO_LIB" "$WORK"/obj/monocypher/*.o
+fi
+
 # 2. App sources (ARC Objective-C + C).
 echo "== iBox"
-CFLAGS="$TARGET -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations -I$ROOT/src -I$ROOT/src/net -I$BEARSSL/inc"
+CFLAGS="$TARGET -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations -I$ROOT/src -I$ROOT/src/net -I$BEARSSL/inc -I$MONOCYPHER"
 OBJS=()
 while IFS= read -r f; do
     o="$WORK/obj/app/$(basename "${f%.*}").o"
@@ -67,7 +79,7 @@ done < <(find "$ROOT/src" \( -name '*.m' -o -name '*.c' \) -not -path '*/launche
 APP="$WORK/iBox.app"
 rm -rf "$APP"
 mkdir -p "$APP"
-"$CC" $TARGET -fuse-ld="$TC/ld" -o "$APP/iBox" "${OBJS[@]}" "$WORK/libbearssl.a" -lz -lgcc_s.1 \
+"$CC" $TARGET -fuse-ld="$TC/ld" -o "$APP/iBox" "${OBJS[@]}" "$WORK/libbearssl.a" "$MONO_LIB" -lz -lgcc_s.1 \
     -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework CoreMedia -framework MediaPlayer -framework ImageIO \
     -framework Security -framework CFNetwork 2>&1 | grep -v -e "built for iOS Simulator" -e "is deprecated" || true

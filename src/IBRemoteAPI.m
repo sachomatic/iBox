@@ -4,6 +4,8 @@
 #import "IBPlayer.h"
 #import "IBMSE.h"
 #import "IBServices.h"
+#import "airplay/IBAirPlayServer.h"
+#import "airplay/IBAirPlayHLS.h"
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVFoundation/AVFoundation.h>
 
@@ -95,6 +97,62 @@ static NSString *RemoveAttrs(NSString *line, NSArray *names) {
     return s;
 }
 
+static NSData *Base64Decode(NSString *s) {  // standard or URL alphabet, padding optional
+    NSMutableData *out = [NSMutableData data];
+    uint32_t acc = 0;
+    int bits = 0;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+              : (c == '+' || c == '-') ? 62 : (c == '/' || c == '_') ? 63 : -1;
+        if (v < 0) continue;
+        acc = acc << 6 | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            uint8_t byte = (uint8_t)(acc >> bits);
+            [out appendBytes:&byte length:1];
+        }
+    }
+    return out;
+}
+
+// YouTube's web HLS masters (what Safari AirPlays) repeat every resolution once per
+// audio language, with the audio muxed in and the copies told apart only by
+// YT-EXT-XTAGS (base64 protobuf "acont=original|dubbed-auto, lang=...") and
+// YT-EXT-AUDIO-CONTENT-ID. Keep the original-language copies (untagged ones are the
+// original too), so the single variant picked later is never an automatic dub (UxPlay #601).
+static NSArray *OriginalAudioVariants(NSArray *lines) {
+    BOOL tagged = NO;
+    for (NSString *l in lines) {
+        if ([l hasPrefix:@"#EXT-X-STREAM-INF"] && [l rangeOfString:@"YT-EXT-XTAGS="].location != NSNotFound) { tagged = YES; break; }
+    }
+    if (!tagged) return lines;
+    NSMutableIndexSet *drop = [NSMutableIndexSet indexSet];
+    NSUInteger kept = 0;
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSString *l = lines[i];
+        if (![l hasPrefix:@"#EXT-X-STREAM-INF"]) continue;
+        NSString *tags = AttrValue(l, @"YT-EXT-XTAGS");
+        NSString *decoded = tags ? [[NSString alloc] initWithData:Base64Decode(tags) encoding:NSISOLatin1StringEncoding] : nil;
+        if (!tags || [decoded rangeOfString:@"original"].location != NSNotFound) {
+            kept++;
+            continue;
+        }
+        [drop addIndex:i];
+        for (NSUInteger j = i + 1; j < lines.count; j++) {  // and its URI line
+            NSString *u = [lines[j] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (!u.length || [u hasPrefix:@"#"]) continue;
+            [drop addIndex:j];
+            break;
+        }
+    }
+    if (!kept) return lines;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSUInteger i = 0; i < lines.count; i++) if (![drop containsIndex:i]) [out addObject:lines[i]];
+    return out;
+}
+
 // Makes a modern playlist acceptable to iOS 6's HLS stack (protocol version <= 4),
 // without touching the media: relabels the version, drops subtitle / caption /
 // I-frame / low-latency / ad-marker lines, and keeps only the audio rendition iOS 6
@@ -150,7 +208,8 @@ static NSArray *LegacyPlaylist(NSArray *lines, NSString *preferredAudio) {
             [out addObject:[kept stringByAppendingString:@",DEFAULT=YES,AUTOSELECT=YES"]];
         } else if ([l hasPrefix:@"#EXT-X-STREAM-INF"]) {
             NSMutableArray *strip = [@[@"SUBTITLES", @"CLOSED-CAPTIONS", @"VIDEO-RANGE", @"HDCP-LEVEL", @"ALLOWED-CPC", @"PATHWAY-ID",
-                                       @"STABLE-VARIANT-ID", @"SCORE", @"SUPPLEMENTAL-CODECS", @"REQ-VIDEO-LAYOUT"] mutableCopy];
+                                       @"STABLE-VARIANT-ID", @"SCORE", @"SUPPLEMENTAL-CODECS", @"REQ-VIDEO-LAYOUT",
+                                       @"YT-EXT-XTAGS", @"YT-EXT-AUDIO-CONTENT-ID"] mutableCopy];
             if ([muxedGroups containsObject:AttrValue(l, @"AUDIO") ?: @"-"]) [strip addObject:@"AUDIO"];
             [out addObject:RemoveAttrs(l, strip)];
         } else {
@@ -223,8 +282,11 @@ static void RecordMasterInfo(NSString *url, NSArray *lines, NSArray *heights) {
 
 static NSString *RewritePlaylist(NSString *text, NSURL *base, NSDictionary *headers, NSDictionary *choices, NSString *source) {
     NSUInteger keep = HLSFlag(@"keep") ? (NSUInteger)[HLSFlag(@"keep") integerValue] : 15;
+    // CRLF playlists: splitting on each of \r and \n would put an empty line between a
+    // STREAM-INF and its URI, which the variant filter below reads as the URI.
+    text = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
     NSArray *original = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSArray *lines = DebugPlaylist(LegacyPlaylist(TrimLivePlaylist(original, keep), choices[@"ib_audio"]));
+    NSArray *lines = DebugPlaylist(LegacyPlaylist(OriginalAudioVariants(TrimLivePlaylist(original, keep)), choices[@"ib_audio"]));
     NSRegularExpression *uriAttr = [NSRegularExpression regularExpressionWithPattern:@"URI=\"([^\"]+)\"" options:0 error:NULL];
     NSRegularExpression *resAttr = [NSRegularExpression regularExpressionWithPattern:@"RESOLUTION=(\\d+)x(\\d+)" options:0 error:NULL];
     NSRegularExpression *bwAttr = [NSRegularExpression regularExpressionWithPattern:@"BANDWIDTH=(\\d+)" options:0 error:NULL];
@@ -332,6 +394,8 @@ static id OnMain(id (^block)(void)) {
 
 + (void)installRoutes:(IBHTTPServer *)s {
     [IBMSE installRoutes:s];
+    [IBAirPlayServer installDebugRoutes:s];
+    [IBAirPlayHLS installRoutes:s];  // /airplay/<id>/…: fMP4 HLS remuxed to TS for AirPlay senders
     // Jellyfin sign-in and home-page requests: status codes and counts only.
     [s route:@"GET" path:@"/api/debug/jellyfin" handler:^(IBHTTPRequest *r, IBHTTPConnection *c) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -680,8 +744,16 @@ static id OnMain(id (^block)(void)) {
             clean[@"jellyfinToken"] = @"";
             clean[@"jellyfinUserId"] = @"";
         }
+        BOOL airplayChanged = NO;
+        for (NSString *k in clean) {
+            if ([k hasPrefix:@"airplay"] && ![clean[k] isEqualToString:[IBSettings get:k] ?: @""]) airplayChanged = YES;
+        }
         [IBSettings update:clean];
-        OnMain(^{ [[IBTV shared] toast:@"Settings saved"]; return (id)nil; });
+        OnMain(^{
+            [[IBTV shared] toast:@"Settings saved"];
+            if (airplayChanged) [IBAirPlayServer reconfigure];  // new TXT records / service on or off
+            return (id)nil;
+        });
         [c sendJSON:@{@"ok": @YES}];
     }];
 
@@ -780,7 +852,10 @@ static IBHTTPServer *server;
 }
 
 + (void)ensureServers {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ [server ensureListening]; });
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [server ensureListening];
+        [IBAirPlayServer ensureListening];
+    });
 }
 
 + (void)startServers {
@@ -795,6 +870,7 @@ static IBHTTPServer *server;
     [self installRoutes:server];
     if (![server listenOnPort:8080 tls:NO]) NSLog(@"iBox: cannot listen on 8080");
     if (tlsReady && ![server listenOnPort:8443 tls:YES]) NSLog(@"iBox: cannot listen on 8443");
+    [IBAirPlayServer start];  // port 7000 + Bonjour _airplay / _raop (main thread)
     [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(ensureServers) userInfo:nil repeats:YES];
 }
 

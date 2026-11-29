@@ -1,4 +1,5 @@
 #import "IBMSE.h"
+#import "IBRemux.h"
 #include <math.h>
 
 static const double kSegment = 6.0;       // nominal HLS segment length (segments are cut on the next keyframe)
@@ -33,36 +34,10 @@ static BOOL BoxAt(const uint8_t *p, size_t n, uint64_t *size, size_t *header) {
 
 /* ================= model ================= */
 
-@interface IBMSESample : NSObject {
-@public
-    double dts, pts, dur;
-    BOOL key;
-    int nalLength;
-}
-@property (nonatomic, strong) NSData *data;
-@property (nonatomic, strong) NSArray *sps, *pps;  // the init segment this frame belongs to
-@end
+// IBMSESample and IBMSETrack are declared in IBRemux.h (shared with AirPlay's HLS remux).
 @implementation IBMSESample
 @end
 
-@interface IBMSETrack : NSObject {
-@public
-    BOOL video, audio, hasInit;
-    uint32_t timescale, trackId;
-    int64_t editMediaTime;
-    uint32_t defDuration, defSize, defFlags;
-    int nalLength;
-    int aacObject, aacFreq, aacChannels;
-    double offset;           // SourceBuffer.timestampOffset
-    uint64_t streamPos;      // bytes of this SourceBuffer consumed so far
-    uint64_t moofPos;
-}
-@property (nonatomic, strong) NSMutableArray *sps, *pps;
-@property (nonatomic, strong) NSMutableData *pending;
-@property (nonatomic, strong) NSData *moof;
-@property (nonatomic, strong) NSMutableArray *samples;  // sorted by dts
-@property (nonatomic, copy) NSString *codec;
-@end
 @implementation IBMSETrack
 - (instancetype)init {
     if (!(self = [super init])) return nil;
@@ -260,6 +235,7 @@ static void ParseFragment(IBMSETrack *t, NSData *moof, uint64_t moofPos, NSData 
                 size_t bl = (size_t)s2 - h2;
                 if (IsType(q + 4, "tfhd") && bl >= 8) {
                     uint32_t flags = BE24(b + 1);
+                    if (t->filterTrack && BE32(b + 4) != t->trackId) break;  // another track of a muxed fragment
                     size_t off = 8;
                     if ((flags & 0x01) && off + 8 <= bl) { base = BE64(b + off); haveBase = YES; off += 8; }
                     if (flags & 0x02) off += 4;
@@ -273,10 +249,17 @@ static void ParseFragment(IBMSETrack *t, NSData *moof, uint64_t moofPos, NSData 
                     uint32_t flags = BE24(b + 1), count = BE32(b + 4);
                     size_t off = 8;
                     uint64_t data = haveNext ? nextData : base;
-                    if (flags & 0x01) { data = base + (int32_t)BE32(b + off); off += 4; }
+                    if ((flags & 0x01) && off + 4 <= bl) { data = base + (int32_t)BE32(b + off); off += 4; }
                     uint32_t firstFlags = 0;
                     BOOL haveFirst = NO;
-                    if (flags & 0x04) { firstFlags = BE32(b + off); haveFirst = YES; off += 4; }
+                    if ((flags & 0x04) && off + 4 <= bl) { firstFlags = BE32(b + off); haveFirst = YES; off += 4; }
+                    // The count comes from the file (AirPlay: any sender's server). Bound it
+                    // by what the box can describe: its per-sample fields, else the mdat
+                    // (samples of the default size). Empty samples would loop for nothing.
+                    size_t perSample = 4 * (((flags >> 8) & 1) + ((flags >> 9) & 1) + ((flags >> 10) & 1) + ((flags >> 11) & 1));
+                    if (perSample) count = (uint32_t)MIN((uint64_t)count, (uint64_t)((bl - MIN(off, bl)) / perSample));
+                    else if (dSize) count = (uint32_t)MIN((uint64_t)count, (uint64_t)mdat.length / dSize + 1);
+                    else count = 0;
                     for (uint32_t i = 0; i < count; i++) {
                         uint32_t dur = dDur, sz = dSize, sf = (i == 0 && haveFirst) ? firstFlags : dFlags;
                         int64_t cts = 0;
@@ -502,7 +485,10 @@ static NSData *VideoPES(IBMSETrack *v, IBMSESample *s) {
 
 static NSData *AudioPES(IBMSETrack *a, NSArray *frames) {
     NSMutableData *es = [NSMutableData data];
-    int profile = MAX(1, a->aacObject) - 1;
+    // ADTS has 2 bits of profile: HE-AAC (SBR 5, PS 29) is sent as its AAC-LC core, which
+    // the decoder upsamples itself (implicit signalling); aacFreq is already the core rate.
+    int object = a->aacObject == 5 || a->aacObject == 29 ? 2 : a->aacObject;
+    int profile = MAX(1, object) - 1;
     for (IBMSESample *f in frames) {
         size_t len = f.data.length + 7;
         uint8_t h[7] = {0xFF, 0xF1,
@@ -647,6 +633,105 @@ static void WriteAudio(NSMutableData *out, IBMSETrack *a, CC *cc, NSArray *frame
     }
 }
 
+NSData *IBRemuxWriteTS(IBMSETrack *v, NSArray *video, IBMSETrack *a, NSArray *audio) {
+    if (!a) audio = nil;  // no format to write ADTS headers with (AudioPES reads a's fields)
+    NSMutableData *out = [NSMutableData dataWithCapacity:3 * 1024 * 1024];
+    CC cc = {0, 0, 0, 0};
+    WriteTables(out, &cc, a != nil);
+    NSUInteger ai = 0;
+    for (IBMSESample *x in video) {
+        // Audio that should be out before this video frame (by decode time), ~6 frames per PES.
+        while (ai < audio.count && ((IBMSESample *)audio[ai])->pts <= x->dts + 0.1) {
+            NSUInteger n = MIN((NSUInteger)6, audio.count - ai);
+            WritePES(out, kPidAudio, &cc.audio, AudioPES(a, [audio subarrayWithRange:NSMakeRange(ai, n)]), -1, NO);
+            ai += n;
+        }
+        int64_t pcr = (int64_t)Ticks(x->dts) - 9000;  // 100 ms before decode time
+        WritePES(out, kPidVideo, &cc.video, VideoPES(v, x), MAX(0, pcr), x->key);
+    }
+    if (a) WriteAudio(out, a, &cc, [audio subarrayWithRange:NSMakeRange(ai, audio.count - ai)]);
+    return out;
+}
+
+NSArray *IBRemuxSilence(IBMSETrack *a, double from, double to) {
+    return Silence(a, from, to);
+}
+
+void IBRemuxAppend(IBMSETrack *t, NSData *bytes) {
+    Append(t, bytes);
+}
+
+NSArray *IBRemuxTracksFromInit(NSData *init) {
+    const uint8_t *p = init.bytes;
+    size_t n = init.length;
+    NSMutableArray *tracks = [NSMutableArray array];
+    NSMutableDictionary *trex = [NSMutableDictionary dictionary];  // track id -> @[duration, size, flags]
+    uint64_t size; size_t h;
+    while (n >= 8 && BoxAt(p, n, &size, &h) && size <= n) {
+        if (IsType(p + 4, "moov")) {
+            const uint8_t *m = p + h;
+            size_t mn = (size_t)size - h;
+            uint64_t s2; size_t h2;
+            while (mn >= 8 && BoxAt(m, mn, &s2, &h2) && s2 <= mn) {
+                if (IsType(m + 4, "trak")) {
+                    IBMSETrack *t = [IBMSETrack new];
+                    WalkInit(t, m + h2, (size_t)s2 - h2);
+                    t->hasInit = t->video || t->audio;
+                    t->filterTrack = YES;
+                    if (t->hasInit) [tracks addObject:t];
+                } else if (IsType(m + 4, "mvex")) {
+                    const uint8_t *x = m + h2;
+                    size_t xn = (size_t)s2 - h2;
+                    uint64_t s3; size_t h3;
+                    while (xn >= 8 && BoxAt(x, xn, &s3, &h3) && s3 <= xn) {
+                        if (IsType(x + 4, "trex") && s3 - h3 >= 24) {
+                            const uint8_t *b = x + h3;
+                            trex[@(BE32(b + 4))] = @[@(BE32(b + 12)), @(BE32(b + 16)), @(BE32(b + 20))];
+                        }
+                        x += s3;
+                        xn -= (size_t)s3;
+                    }
+                }
+                m += s2;
+                mn -= (size_t)s2;
+            }
+        }
+        p += size;
+        n -= (size_t)size;
+    }
+    for (IBMSETrack *t in tracks) {
+        NSArray *d = trex[@(t->trackId)];
+        if (!d) continue;
+        t->defDuration = [d[0] unsignedIntValue];
+        t->defSize = [d[1] unsignedIntValue];
+        t->defFlags = [d[2] unsignedIntValue];
+    }
+    return tracks;
+}
+
+NSArray *IBRemuxSamples(IBMSETrack *t, NSData *data) {
+    // The first real moof: its size is plausible and its first child is mfhd.
+    const uint8_t *p = data.bytes;
+    size_t n = data.length, at = SIZE_MAX;
+    for (size_t i = 0; i + 16 <= n; i++) {
+        if (p[i + 4] == 'm' && IsType(p + i + 4, "moof") && IsType(p + i + 12, "mfhd") && BE32(p + i) >= 24 && BE32(p + i) <= n - i) {
+            at = i;
+            break;
+        }
+    }
+    t.samples = [NSMutableArray array];
+    [t.pending setLength:0];
+    t.moof = nil;
+    t->streamPos = 0;
+    if (at == SIZE_MAX) return t.samples;
+    Append(t, at ? [data subdataWithRange:NSMakeRange(at, n - at)] : data);
+    [t.pending setLength:0];  // a cut-off last box
+    t.moof = nil;
+    NSArray *out = t.samples;
+    t.samples = [NSMutableArray array];
+    return out;
+}
+
 static NSData *BuildSegment(IBMSESession *s, NSInteger k, NSString **why) {
     IBMSETrack *v = [s trackOfKind:YES], *a = [s trackOfKind:NO];
     if (!v) { *why = @"no video track"; return nil; }
@@ -710,22 +795,7 @@ static NSData *BuildSegment(IBMSESession *s, NSInteger k, NSString **why) {
         [audio insertObjects:pad atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, pad.count)]];
     }
 
-    NSMutableData *out = [NSMutableData dataWithCapacity:3 * 1024 * 1024];
-    CC cc = {0, 0, 0, 0};
-    WriteTables(out, &cc, a != nil);
-    NSUInteger ai = 0;
-    for (NSUInteger i = from; i < to; i++) {
-        IBMSESample *x = v.samples[i];
-        // Audio that should be out before this video frame (by decode time), ~6 frames per PES.
-        while (ai < audio.count && ((IBMSESample *)audio[ai])->pts <= x->dts + 0.1) {
-            NSUInteger n = MIN((NSUInteger)6, audio.count - ai);
-            WritePES(out, kPidAudio, &cc.audio, AudioPES(a, [audio subarrayWithRange:NSMakeRange(ai, n)]), -1, NO);
-            ai += n;
-        }
-        int64_t pcr = (int64_t)Ticks(x->dts) - 9000;  // 100 ms before decode time
-        WritePES(out, kPidVideo, &cc.video, VideoPES(v, x), MAX(0, pcr), x->key);
-    }
-    WriteAudio(out, a, &cc, [audio subarrayWithRange:NSMakeRange(ai, audio.count - ai)]);
+    NSData *out = IBRemuxWriteTS(v, [v.samples subarrayWithRange:NSMakeRange(from, to - from)], a, audio);
     s.readPosition = tStart;
     [s note:[NSString stringWithFormat:@"seg%ld: video %.2f-%.2f (%lu frames), audio %lu frames, %lu KB", (long)k,
              tStart, tEnd < 1e11 ? tEnd : BufferedEnd(v), (unsigned long)(to - from), (unsigned long)audio.count,

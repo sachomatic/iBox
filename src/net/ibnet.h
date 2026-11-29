@@ -30,4 +30,11 @@ void ib_set_timeout(ib_conn *c, int seconds);
 int ib_tls_error(ib_conn *c);  // BearSSL error code of the last failure (0 = none)
 void ib_close(ib_conn *c);
 
+// Listening socket on all interfaces. dual_stack also accepts IPv6 (Bonjour hands
+// senders our AAAA records too); it falls back to IPv4 only. Returns the fd or -1.
+int ib_listen(int port, int dual_stack);
+// 1 when something accepts connections on 127.0.0.1:port (iOS takes listening
+// sockets away from a suspended app; this spots it).
+int ib_port_alive(int port);
+
 #endif

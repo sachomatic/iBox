@@ -64,6 +64,7 @@ typedef void (^IBResolveDone)(NSString *url, NSString *error);
 // event: "start", "progress", "pause", "stop"; position in seconds
 @property (nonatomic, copy) void (^onEvent)(IBMedia *media, NSString *event, NSTimeInterval position, BOOL paused);
 @property (nonatomic, copy) void (^onFail)(IBMedia *media, NSString *message);  // playback failed (e.g. undecodable)
+@property (nonatomic) BOOL playedToEnd;  // set by the player when it reached the end (not stopped, not failed)
 + (instancetype)mediaWithTitle:(NSString *)title url:(NSString *)url;
 @end
 

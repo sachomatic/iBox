@@ -17,6 +17,7 @@ Release 1.0: [download the .deb](https://github.com/sachomatic/iBox/releases/tag
 | **Screen sharing** | **Browser cast:** open `https://<iphone-ip>:8443/cast` on a computer and share a screen, window or tab. **VNC viewer:** works with Android (droidVNC-NG), Windows (TightVNC/UltraVNC), macOS and Linux. Supports Raw, CopyRect, Hextile, Zlib and ZRLE. |
 | **Radio** | More than 30,000 stations from radio-browser.info: popular in your country, worldwide, by genre, and search. |
 | **Live TV** | **iBox selection**: a French list where every channel was played and checked on an iPhone 4 (one working stream per channel, best quality the phone takes, no quality switching). Also the full iptv-org list for your country, and **as many M3U playlists of your own** as you want. Channels the iPhone 4 can't decode can be converted by an optional server (`tools/ipad`). |
+| **AirPlay** | Pick **iBox** in the AirPlay menu of a recent iPhone or iPad (iOS 16-26): videos from Safari and video apps, and from the **YouTube app**, play on the TV with pause, seek and stop from the phone. Photos are shown full screen if iOS still sends them. No screen mirroring. See [AirPlay](#airplay). |
 | **Play a link** | Any `.mp4` / `.m3u8` / `.mp3` / `.m3u` / YouTube / Spotify URL, from the TV or the remote. |
 | **Remotes** | **iPhone screen as a trackpad:** drag to move, tap = OK, two fingers = Back, hold = Home. **Web remote:** `http://<iphone-ip>:8080` on any phone or computer, with D-pad, live typing, search, link casting, now playing with seek, volume and settings. **Keyboard:** arrow keys work in the web remote. |
 | **Player options** | Press **Down**, or the **Options** button on the iPhone remote or the web remote, while a video plays (the info bar shows the hint): audio language, subtitles, quality and picture (fit / fill / stretch). See [Player options](#player-options). |
@@ -232,6 +233,43 @@ The A4 decodes **H.264 Main/Baseline up to 720p30** with AAC or MP3 audio, in MP
 can't decode H.264 High profile, HEVC, VP9 or AV1. Jellyfin transcodes for you. Direct links in
 other formats show "format not supported by the iPhone 4".
 
+### AirPlay
+
+iBox is an AirPlay 1 video receiver on port 7000, published over Bonjour as `iBox`
+(`_airplay._tcp`, plus `_raop._tcp`). It pairs with the phone (Ed25519 / X25519, no PIN),
+then plays what the phone sends with its own player, so the [video formats](#video-formats)
+limits apply. Like every third-party receiver, it presents itself to iOS as an Apple TV.
+
+| Works | Doesn't |
+|---|---|
+| Videos from Safari and apps that send a link (MP4 or HLS): played through the HLS proxy, one variant ≤ 720p | **Screen mirroring** and AirPlay **audio**: they need Apple's FairPlay, which iBox doesn't have (the TV says so) |
+| **YouTube app**: the phone hands over its playlists (FCUP) and iBox turns YouTube's fMP4 segments into MPEG-TS for iOS 6 | Apps with **DRM** (Netflix, Apple TV+, most paid streaming) |
+| fMP4 HLS from any site, remuxed the same way | **HEVC, VP9, AV1, 1080p or 4K** videos: refused at once with the reason on the TV |
+| Photos (`PUT /photo`), if iOS still sends them: JPEG up to 48 MP, shown at 1280 px | HEIC photos (iBox needs JPEG), slideshows |
+
+Pause, seek and stop work from the phone and from the TV remote, and the phone's player
+follows (events on its `/reverse` channel). When the AirPlay video ends or the phone stops it,
+what iBox was playing before comes back; after Back on the remote, nothing does.
+**Settings › AirPlay receiver** turns it off; the web remote also has the `_raop` and features
+options (`airplayEnabled`, `airplayRAOP`, `airplayFeatures`, `airplayServerInfoFeatures`).
+
+The phone keeps no log, so iBox records every AirPlay request and reply, the pairing steps,
+the events sent and how each item ended: `GET /api/debug/airplay` on port 8080
+(`?since=<seq>` for newer entries, `&clear=1` to start over). Polled requests (playback-info,
+feedback) are only counted after the first few, in `polls`.
+
+Without an iPhone, `tools/airplay_sim.py` plays the sender (pairing, `/reverse`, events) from
+a computer (`python -m pip install --user cryptography zeroconf` first):
+
+```bash
+python tools/airplay_browse.py                       # what Bonjour shows, features decoded
+python -I tools/airplay_pair_test.py 192.168.1.128   # /info, pairing in RTSP and HTTP framing
+python -I -u tools/airplay_sim.py 192.168.1.128 play https://example.com/video.mp4 --start 10     --script "wait:8,pause,wait:3,play,seek:35,wait:4,scrubget,stop"
+python -I -u tools/airplay_sim.py 192.168.1.128 photo a.jpg b.jpg
+python -I -u tools/airplay_sim.py 192.168.1.128 mlhls https://example.com/fmp4/master.m3u8 --yt  # YouTube-app path
+python -I -u tools/airplay_sim.py 192.168.1.128 edge https://example.com/video.mp4                # corner cases
+```
+
 ## Build and install (from Windows with WSL or Docker, or Linux)
 
 **With Docker** (no Linux needed):
@@ -321,6 +359,9 @@ launchctl unload /Library/LaunchDaemons/com.ibox.watchdog.plist
 | `GET /api/debug/videolayers` | Video layers on screen (web video too): drawing frames, time, size, URL |
 | `GET /api/debug/bridge` | Installs the shim and the MediaSource bridge in the `/api/debug/web` page |
 | `POST|GET /mse/<id>/…` | The bridge itself (append, remove, duration, eos; `index.m3u8`, `seg<n>.ts`) |
+| `GET /api/debug/airplay` | AirPlay trace: requests and replies, events, pairing, sessions, current item (`?since=`, `&clear=1`) |
+| `POST /api/debug/airplay-hls?op=expand|choose` | A playlist in the body: expanded (YouTube condensed URLs), or the variant and audio iBox would pick |
+| `GET /airplay/<id>/…` | The fMP4 → MPEG-TS remux of an AirPlay stream (`index.m3u8`, `seg<n>.ts`) |
 
 ## How it's built
 
@@ -335,10 +376,12 @@ src/net/ibnet.c          TCP + BearSSL TLS (client and server)
 src/net/IBHTTP.m         HTTP/1.1 client and threaded HTTP server
 src/IBStreamProbe.m      stream check: playlist, variant, segment format, TS / H.264 header
 src/services/*.m         Jellyfin, YouTube (embedded player), Spotify, Screen share (cast + VNC)
+src/airplay/             AirPlay receiver: port 7000 server, pairing, video, photos, FCUP + fMP4 remux
 src/launcher/            ibox-launch (SpringBoardServices launcher / watchdog)
 res/                     Info.plist, web remote, cast page, ytshim.js, CA bundle, icons
-tools/                   usbproxy, toolchain setup, icon generator, VNC test server, channel sweep
+tools/                   usbproxy, toolchain setup, icon generator, VNC test server, channel sweep, AirPlay sender simulator
 third_party/bearssl-0.6  BearSSL (MIT)
+third_party/monocypher   Monocypher 4.0.3 (BSD-2 / CC0): Ed25519, X25519, SHA-512 for AirPlay pairing
 ```
 
 iOS 6's own TLS stack fails against many current servers (no AES-GCM or ChaCha20, outdated
