@@ -210,9 +210,16 @@ def test_misc(host, port):
     c = Conn(host, port, "RTSP/1.0")
     st, h, _ = c.request("OPTIONS", "*")
     check("RTSP OPTIONS lists methods", st == "RTSP/1.0 200 OK" and "SETUP" in h.get("public", ""), h.get("public", ""))
-    st, h, _ = c.request("POST", "/fp-setup", b"\x46\x50\x4c\x59\x03\x01\x01\x00\x00\x00\x00\x04\x02\x00\x02\xbb",
-                         "application/octet-stream")
-    check("fp-setup logged and refused with 501", st == "RTSP/1.0 501 Not Implemented", str(st))
+    # FairPlay v3 handshake, as AirPlay 1015.x sends it: phase 1 (mode in byte 14), then phase 2.
+    st, h, body = c.request("POST", "/fp-setup", b"\x46\x50\x4c\x59\x03\x01\x01\x00\x00\x00\x00\x04\x02\x00\x02\xbb",
+                            "application/octet-stream")
+    check("fp-setup phase 1 -> 142-byte FPLY reply", st == "RTSP/1.0 200 OK" and len(body) == 142 and body[:4] == b"FPLY", f"{st} {len(body)}")
+    req2 = b"FPLY\x03\x01\x03\x00\x00\x00\x00\x98" + bytes(range(132)) + bytes(range(200, 220))
+    st, h, body = c.request("POST", "/fp-setup", req2, "application/octet-stream")
+    check("fp-setup phase 2 -> 32 bytes ending with the request's last 20",
+          st == "RTSP/1.0 200 OK" and len(body) == 32 and body[12:] == req2[144:], f"{st} {len(body)}")
+    st, h, body = c.request("POST", "/fp-setup", b"FPLY" + bytes(20), "application/octet-stream")
+    check("fp-setup with an unknown body -> 400", st == "RTSP/1.0 400 Bad Request", str(st))
     st, h, body = c.request("GET_PARAMETER", "rtsp://ibox/1", b"volume\r\n", "text/parameters")
     check("GET_PARAMETER volume", st == "RTSP/1.0 200 OK" and body.startswith(b"volume:"), f"{st} {body!r}")
     c.close()

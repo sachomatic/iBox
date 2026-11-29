@@ -382,6 +382,7 @@ res/                     Info.plist, web remote, cast page, ytshim.js, CA bundle
 tools/                   usbproxy, toolchain setup, icon generator, VNC test server, channel sweep, AirPlay sender simulator
 third_party/bearssl-0.6  BearSSL (MIT)
 third_party/monocypher   Monocypher 4.0.3 (BSD-2 / CC0): Ed25519, X25519, SHA-512 for AirPlay pairing
+third_party/fairplay-replies  the fixed FairPlay handshake replies AirPlay senders expect (LGPL-2.1+, from shairplay/UxPlay; no decryption)
 ```
 
 iOS 6's own TLS stack fails against many current servers (no AES-GCM or ChaCha20, outdated

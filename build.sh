@@ -13,6 +13,7 @@ DIST="$ROOT/dist"
 VERSION="1.0-$(date +%Y%m%d%H%M)"
 BEARSSL="$ROOT/third_party/bearssl-0.6"
 MONOCYPHER="$ROOT/third_party/monocypher"
+FPREPLIES="$ROOT/third_party/fairplay-replies"  # LGPL-2.1+, compiled on its own
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
 CC="$TC/clang"
@@ -62,7 +63,7 @@ fi
 
 # 2. App sources (ARC Objective-C + C).
 echo "== iBox"
-CFLAGS="$TARGET -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations -I$ROOT/src -I$ROOT/src/net -I$BEARSSL/inc -I$MONOCYPHER"
+CFLAGS="$TARGET -O2 -Wall -Wno-unused-function -Wno-deprecated-declarations -I$ROOT/src -I$ROOT/src/net -I$BEARSSL/inc -I$MONOCYPHER -I$FPREPLIES"
 OBJS=()
 while IFS= read -r f; do
     o="$WORK/obj/app/$(basename "${f%.*}").o"
@@ -74,6 +75,11 @@ while IFS= read -r f; do
         esac
     fi
 done < <(find "$ROOT/src" \( -name '*.m' -o -name '*.c' \) -not -path '*/launcher/*' | sort)
+FP_OBJ="$WORK/obj/fp_replies.o"
+if [ ! -f "$FP_OBJ" ] || [ -n "$(find "$FPREPLIES" -newer "$FP_OBJ" -print -quit)" ]; then
+    "$CC" $TARGET -O2 -Wall -I"$FPREPLIES" -c "$FPREPLIES/fp_replies.c" -o "$FP_OBJ"
+fi
+OBJS+=("$FP_OBJ")
 
 # Linking without -fobjc-arc: iOS 6 has the ARC runtime built in, so no libarclite.
 APP="$WORK/iBox.app"

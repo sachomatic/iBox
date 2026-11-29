@@ -6,6 +6,7 @@
 #import "IBCore.h"
 #import "IBTV.h"
 #include "ibnet.h"
+#include "fp_replies.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1016,11 +1017,17 @@ static NSString *PeerString(const struct sockaddr_storage *ss, NSString **hostOu
         }
     }];
 
-    // FairPlay: not implemented on purpose (the canned v3 replies are not vendored).
-    // Logged so a trace shows whether a sender needs it before /play.
+    // FairPlay v3 handshake: recent iOS (AirPlay 1015.x) sends it first, even to cast a
+    // video, and gives up on a receiver that refuses it. The replies are fixed data
+    // (third_party/fairplay-replies, LGPL); iBox decrypts nothing with it.
     [self route:@"POST" path:@"/fp-setup" handler:^IBAirPlayResponse *(IBAirPlayRequest *req) {
-        NSLog(@"iBox: AirPlay: fp-setup (%lu bytes) not supported", (unsigned long)req.body.length);
-        return [IBAirPlayResponse status:501];
+        unsigned char reply[142];
+        int n = ib_fp_setup_reply(req.body.bytes, req.body.length, reply, sizeof reply);
+        if (n < 0) {
+            NSLog(@"iBox: AirPlay: fp-setup with an unknown %lu-byte body", (unsigned long)req.body.length);
+            return [IBAirPlayResponse status:400];
+        }
+        return [IBAirPlayResponse data:[NSData dataWithBytes:reply length:(NSUInteger)n] type:@"application/octet-stream"];
     }];
     [self route:@"POST" path:@"/fp-setup2" handler:^IBAirPlayResponse *(IBAirPlayRequest *req) {
         return [IBAirPlayResponse status:421];  // as UxPlay
