@@ -409,6 +409,21 @@ def run_script(ctl, script, state):
                 state.setdefault("cpu", []).append(round(load))
         elif cmd == "photo":
             put_photo(ctl, open(arg, "rb").read(), str(uuid.uuid4()).upper())
+        elif cmd == "queue":  # Jellyfin style: playlistInsert of a next item after the one playing
+            state["queued"] = str(uuid.uuid4()).upper()
+            entry = play_plist(state["location"], 0, state["mediaType"], state["queued"])
+            ctl.bplist("POST", "/action", {"type": "playlistInsert",
+                                           "params": {"afterItem": {"uuid": state["item"]}, "item": entry}})
+            log(f"   queued {state['queued'][:8]} after {state['item'][:8]}")
+        elif cmd == "hangup":  # the phone leaves without /stop: it closes the event channel
+            state["ev"].sock.close()
+            log("   event channel closed by the sender")
+        elif cmd == "tv":  # what iBox's player shows now
+            import json
+            with urllib.request.urlopen(f"http://{state['host']}:{state['api']}/api/state", timeout=10) as r:
+                p = json.load(r).get("player") or {}
+            log(f"   TV: title={p.get('title')!r} position={p.get('position')}")
+            state.setdefault("tv", []).append(p.get("title"))
         else:
             problem(f"unknown script step {step}")
 
@@ -619,7 +634,8 @@ def main():
                                                      fmt=plistlib.FMT_BINARY), "application/x-apple-binary-plist")
     set_properties(ctl)
     ctl.expect(200, "POST", "/rate?value=1.000000")
-    state = {"host": a.host, "api": a.api, "location": loc, "mediaType": "streaming" if mlhls else "file", "item": item}
+    state = {"host": a.host, "api": a.api, "location": loc, "mediaType": "streaming" if mlhls else "file", "item": item,
+             "ev": ev_conn}
     try:
         if a.mode == "insert":
             run_script(ctl, "wait:15", state)

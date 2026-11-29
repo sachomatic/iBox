@@ -24,6 +24,10 @@ static id OnMain(id (^block)(void)) {
 @property (nonatomic, strong) IBAirPlayConnection *connection;
 @property (atomic) NSUInteger sent, answered;
 @property (nonatomic, readonly) BOOL closed;
+// How it ended, for "has the sender left?": replaced by a newer /reverse of the session,
+// or stale (the phone stopped answering, e.g. asleep: the video keeps playing then).
+// Otherwise the phone hung up.
+@property (atomic) BOOL replaced, stale;
 - (BOOL)send:(NSDictionary *)event;  // NO: closed or backed up (the event is dropped)
 - (void)run;    // on the connection's thread, until the socket closes
 - (void)close;  // any thread
@@ -127,6 +131,7 @@ static id OnMain(id (^block)(void)) {
                 // 30 s without the answer: the phone no longer reads this socket. It opens
                 // a new /reverse when it comes back.
                 [server logEvent:@"reverse: phone stopped answering, closed" connection:c extra:@{@"plist": next[1]}];
+                self.stale = YES;
                 break;
             }
 
@@ -182,6 +187,7 @@ static id OnMain(id (^block)(void)) {
 @property (nonatomic, copy) NSString *failure;
 @property (nonatomic) BOOL fcup;                  // mlhls:// (YouTube app): playlists come over the reverse channel
 @property (nonatomic, copy) NSString *hlsURL;     // the local TS stream IBAirPlayHLS built for it
+@property (nonatomic, strong) IBAirPlayItem *next;  // playlistInsert after this item: plays when it ends
 @end
 @implementation IBAirPlayItem
 @end
@@ -424,6 +430,8 @@ static NSString *FailureMessage(IBStreamVerdict verdict, NSString *reason) {
     if (item.hlsURL) [IBAirPlayHLS close:item.hlsURL];
     BOOL ended = !how && !item.failure && item.media.playedToEnd;  // not Back near the end
     BOOL replaced = [how isEqualToString:@"replaced"] || [how isEqualToString:@"taken"];
+    IBAirPlayItem *next = ended ? item.next : nil;
+    item.next = nil;
     if (ended) {
         // The sequence a working receiver sends at the end of an item (#629).
         SendState(item, @"loading", nil, nil);
@@ -444,7 +452,9 @@ static NSString *FailureMessage(IBStreamVerdict verdict, NSString *reason) {
         [self updateSnapshot:nil info:nil];
         [gMonitor invalidate];
         gMonitor = nil;
-        if ([how isEqualToString:@"photo"]) {
+        if (next) {
+            [self start:next];  // the sender's queue goes on (start: keeps gPrevious for after it)
+        } else if ([how isEqualToString:@"photo"]) {
             // kept: it comes back after the pictures
         } else if (how || ended || item.failure) {
             [self scheduleRestore];
@@ -551,6 +561,17 @@ static NSString *FailureMessage(IBStreamVerdict verdict, NSString *reason) {
     [tv playMedia:m];   // releases the YouTube web view's decoder, closes overlays
     [self updateSnapshot:item info:nil];
     if (!gMonitor) gMonitor = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+}
+
+// The phone closed the session's event channel and opened no other: it left without a
+// /stop (iOS 27 does that when AirPlay is turned off on the phone, or after a pause in
+// some apps). The video would otherwise sit paused on the TV for good.
++ (void)senderGone:(NSString *)sid {
+    IBAirPlayItem *item = gItem;
+    if (!item || ![item.sessionID isEqualToString:sid] || ChannelFor(sid)) return;
+    NSLog(@"iBox: AirPlay sender left (session %@): stopping", sid);
+    [[IBAirPlayServer shared] logEvent:@"sender left" connection:nil extra:@{@"uuid": item.uuid ?: @""}];
+    [self finish:item how:@"sender left" stopPlayer:YES];
 }
 
 // The current item, if `req` may control it: same session, or a sender without one.
@@ -665,11 +686,19 @@ static void Toast(NSString *message) {
             }
             if (old) {
                 [server logEvent:@"reverse replaced" connection:old.connection extra:nil];
+                old.replaced = YES;
                 [old close];
             }
             [ch run];
             @synchronized (s) {
                 if (s.state[@"events"] == ch) [s.state removeObjectForKey:@"events"];
+            }
+            if (!ch.replaced && !ch.stale) {
+                // The phone hung up. A moment's grace: it may be re-opening the channel.
+                NSString *sid = s.sessionID;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    [self senderGone:sid];
+                });
             }
         };
         return resp;
@@ -808,6 +837,10 @@ static void Toast(NSString *message) {
                     NSLog(@"iBox: AirPlay playlistRemove of %@, not the item playing (%@): ignored", removed, item.uuid);
                     return (id)nil;
                 }
+                if (item.next) {
+                    [self start:item.next];  // as AVQueuePlayer: removing the current item plays the next
+                    return (id)nil;
+                }
                 item.removedAt = CFAbsoluteTimeGetCurrent();
                 IBPlayer *p = [IBTV shared].player;
                 NSDictionary *pi = [p playbackInfo];
@@ -826,6 +859,20 @@ static void Toast(NSString *message) {
             if (!item) {
                 NSLog(@"iBox: AirPlay playlistInsert refused: %@", error);
                 return [IBAirPlayResponse status:400];
+            }
+            // "afterItem" = the item playing: it goes in the queue (Jellyfin sends /play and
+            // at once the next item this way). After a playlistRemove, or after nothing
+            // known, it plays now (VK switches videos with remove + insert, #629).
+            NSString *after = IBString(IBDict(params[@"afterItem"])[@"uuid"]);
+            BOOL queued = after.length && [OnMain(^{
+                IBAirPlayItem *cur = [self itemFor:req];
+                if (!cur || ![after isEqualToString:cur.uuid] || cur.removedAt > 0 || cur.failure) return (id)@NO;
+                cur.next = item;
+                return (id)@YES;
+            }) boolValue];
+            if (queued) {
+                [server logEvent:@"queued" connection:nil extra:@{@"uuid": item.uuid, @"after": after}];
+                return [IBAirPlayResponse status:200];
             }
             return [self play:item] ?: [IBAirPlayResponse status:200];
         }
