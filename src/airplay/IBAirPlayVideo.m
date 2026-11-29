@@ -108,7 +108,10 @@ static id OnMain(id (^block)(void)) {
                     char junk[1024];
                     long n = [c readBytes:junk length:sizeof junk];
                     if (n <= 0) dead = YES;
-                    else [server logEvent:@"reverse: unexpected bytes" connection:c extra:@{@"bytes": @(n)}];
+                    else {  // the phone sends ~162 bytes every 15 s during long sessions: what is it?
+                        NSString *text = [[NSString alloc] initWithBytes:junk length:(NSUInteger)MIN(n, 200) encoding:NSISOLatin1StringEncoding];
+                        [server logEvent:@"reverse: unexpected bytes" connection:c extra:@{@"bytes": @(n), @"text": text ?: @""}];
+                    }
                 }
                 [_cond lock];
                 if (dead) _closed = YES;

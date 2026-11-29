@@ -17,7 +17,7 @@ Release 1.0: [download the .deb](https://github.com/sachomatic/iBox/releases/tag
 | **Screen sharing** | **Browser cast:** open `https://<iphone-ip>:8443/cast` on a computer and share a screen, window or tab. **VNC viewer:** works with Android (droidVNC-NG), Windows (TightVNC/UltraVNC), macOS and Linux. Supports Raw, CopyRect, Hextile, Zlib and ZRLE. |
 | **Radio** | More than 30,000 stations from radio-browser.info: popular in your country, worldwide, by genre, and search. |
 | **Live TV** | **iBox selection**: a French list where every channel was played and checked on an iPhone 4 (one working stream per channel, best quality the phone takes, no quality switching). Also the full iptv-org list for your country, and **as many M3U playlists of your own** as you want. Channels the iPhone 4 can't decode can be converted by an optional server (`tools/ipad`). |
-| **AirPlay** | Pick **iBox** in the AirPlay menu of a recent iPhone or iPad (iOS 16-26): videos from Safari and video apps, and from the **YouTube app**, play on the TV with pause, seek and stop from the phone. Photos are shown full screen if iOS still sends them. No screen mirroring. See [AirPlay](#airplay). |
+| **AirPlay** | Pick **iBox** in the AirPlay menu of a recent iPhone or iPad (tested with iOS 27.3): videos from Safari and video apps (Jellyfin…), and from the **YouTube app**, play on the TV with pause, seek and stop from the phone. No screen mirroring, so not the Photos app, which only offers mirroring now. See [AirPlay](#airplay). |
 | **Play a link** | Any `.mp4` / `.m3u8` / `.mp3` / `.m3u` / YouTube / Spotify URL, from the TV or the remote. |
 | **Remotes** | **iPhone screen as a trackpad:** drag to move, tap = OK, two fingers = Back, hold = Home. **Web remote:** `http://<iphone-ip>:8080` on any phone or computer, with D-pad, live typing, search, link casting, now playing with seek, volume and settings. **Keyboard:** arrow keys work in the web remote. |
 | **Player options** | Press **Down**, or the **Options** button on the iPhone remote or the web remote, while a video plays (the info bar shows the hint): audio language, subtitles, quality and picture (fit / fill / stretch). See [Player options](#player-options). |
@@ -245,11 +245,22 @@ limits apply. Like every third-party receiver, it presents itself to iOS as an A
 | Videos from Safari and apps that send a link (MP4 or HLS): played through the HLS proxy, one variant ≤ 720p | **Screen mirroring** and AirPlay **audio**: they need Apple's FairPlay, which iBox doesn't have (the TV says so) |
 | **YouTube app**: the phone hands over its playlists (FCUP) and iBox turns YouTube's fMP4 segments into MPEG-TS for iOS 6 | Apps with **DRM** (Netflix, Apple TV+, most paid streaming) |
 | fMP4 HLS from any site, remuxed the same way | **HEVC, VP9, AV1, 1080p or 4K** videos: refused at once with the reason on the TV |
-| Photos (`PUT /photo`), if iOS still sends them: JPEG up to 48 MP, shown at 1280 px | HEIC photos (iBox needs JPEG), slideshows |
+| Photos sent the old way (`PUT /photo`, older senders and apps): JPEG up to 48 MP, shown at 1280 px | The **Photos app**: on iOS 27 it asks for screen mirroring, for photos and videos alike. HEIC photos, slideshows |
 
 Pause, seek and stop work from the phone and from the TV remote, and the phone's player
 follows (events on its `/reverse` channel). When the AirPlay video ends or the phone stops it,
-what iBox was playing before comes back; after Back on the remote, nothing does.
+what iBox was playing before comes back; after Back on the remote, nothing does. A phone that
+leaves without saying so (AirPlay turned off on it: iOS 27 just closes its connections) is
+noticed when its event channel closes, and iBox stops 4 s later. A next item the app queues
+(`playlistInsert` after the current one, as Jellyfin does) plays when the current one ends.
+
+What iOS 27 (AirPlay 1015.x) does, as seen from iBox: a FairPlay handshake first
+(`/fp-setup`, answered with the fixed replies in `third_party/fairplay-replies`; nothing is
+decrypted), a session `SETUP` that carries `combinedGetInfoWithControlSetup` (iBox answers with
+its `/info` description, an NTP timing port and `eventPort` 0), then pairing and the AirPlay 1
+video requests on separate connections. It also asks to send its own sound (an audio `SETUP`),
+which iBox refuses: if the phone's sound stays on iBox afterwards, pick the iPhone in Control
+Center › AirPlay.
 **Settings › AirPlay receiver** turns it off; the web remote also has the `_raop` and features
 options (`airplayEnabled`, `airplayRAOP`, `airplayFeatures`, `airplayServerInfoFeatures`).
 
